@@ -1,0 +1,439 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>轨迹逆向合成实验看板 · Workspace 恢复</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f7fa;color:#142d46;font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif}
+main{width:min(1150px,94%);margin:26px auto 50px}
+header,.bar,.row{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+header{padding:0 0 21px;border-bottom:1px solid #dce4ea}
+b,.label{font-weight:650}header b{font-size:17px}header i{font-style:normal;color:#076a64;font-size:26px;vertical-align:-2px;margin-right:9px}
+.badge{padding:4px 12px;border-radius:30px;font-size:13px;background:#dbf2eb;color:#076654}
+h1{font-size:clamp(26px,3.5vw,36px);letter-spacing:-1px;margin:21px 0 1px}h2{font-size:18px;margin:0 0 16px}h3{font-size:14px;margin:16px 0 6px}
+p{margin:4px 0;color:#52677a}small{color:#52677a;font-size:13px}
+.row{justify-content:flex-start;gap:8px}
+button,.file,select,input{font:inherit;font-size:14px;color:#213e56;max-width:100%;border:1px solid #cdd9e3;border-radius:8px;background:white;padding:8px 13px;cursor:pointer}
+button:hover,.file:hover{background:#edf6f8;border-color:#87aab7}button:disabled{opacity:.5;cursor:default}button.primary{background:#086e68;border-color:#086e68;color:white;font-weight:600}button.primary:hover{background:#005851}
+.grid{display:grid;grid-template-columns:340px minmax(0,1fr);gap:19px;margin-top:23px;align-items:start}
+section,aside{background:white;padding:23px;border:1px solid #dce5ed;border-radius:15px;box-shadow:0 3px 10px #18335c04;min-width:0}
+label{display:block;font-weight:600;font-size:14px;margin-top:16px}input,select{display:block;width:100%;margin:7px 0;min-width:0}
+input::file-selector-button{border:none;background:#ebf1f6;padding:6px 9px;margin-right:8px;color:#27445e;border-radius:6px;cursor:pointer}
+details{margin:14px 0}summary{color:#14576a;font-size:14px;cursor:pointer}aside .primary{width:100%;margin:4px 0;padding:11px}
+hr{border:0;border-top:1px solid #e3e9ee;margin:18px 0}
+#blank{text-align:center;padding:68px 0}#blank span{display:block;letter-spacing:3px;font-size:30px;color:#107d73;margin-bottom:17px}
+pre{white-space:pre-wrap;word-break:break-word;overflow:auto;max-height:320px;padding:14px;background:#f3f6fa;border-radius:8px;font:13px/1.6 Consolas,monospace}
+#info{overflow-wrap:anywhere}#error,.warn{color:#984512}#error{font-size:14px;margin-top:7px;overflow-wrap:anywhere}
+#stats{display:grid;grid-template-columns:repeat(3,1fr);margin:16px 0;background:#f0f6f8;padding:13px;border-radius:10px;text-align:center;color:#577084;font-size:13px}#stats b{display:block;font-size:23px;color:#153c56}
+#logs{margin:7px 0}#logs details{margin:6px 0;padding:7px 10px;background:#f6f9fb;border-radius:6px;overflow-wrap:anywhere}
+#logs summary{color:#2c485f}
+code{word-break:break-all}
+@media(max-width:780px){.grid{grid-template-columns:1fr}section,aside{padding:16px}main{margin-top:12px}.bar{gap:8px}#blank{padding:28px 0}}
+</style></head><body>
+<main>
+<header><b><i>↶</i>轨迹逆向合成实验看板</b><span class="badge">●　仅在本机处理 · 文件不外传</span></header>
+<div class="bar"><div><h1>恢复历史 Workspace</h1><p>选择一条轨迹和目标轮次，导出该轮结束时可恢复的文件。</p></div>
+<div class="row"><button id="d0">示例 01 · 有终点</button><button id="d1">示例 03 · 仅轨迹</button></div></div>
+<div class="grid"><aside>
+<div class="bar"><b>恢复设置</b><button id="clear">清空</button></div>
+<label for="src">01　交互轨迹</label><input id="src" type="file" accept=".jsonl,.json"><small>单个 JSONL 或任务 JSON，总计 ≤ 16 MiB</small>
+<label for="cut">02　恢复到</label><select id="cut" disabled><option>请先选择轨迹</option></select>
+<label for="end">03　终点文件夹（可选）</label><input id="end" type="file" webkitdirectory multiple><small>不选时按轨迹提取所需文件。仅支持 UTF-8 文本。</small>
+<details><summary>补充写入记录或实跑回执</summary>
+<label for="writes">写入记录 writes.json</label><input type="file" accept=".json" id="writes">
+<label for="actual">工具回执 actual.json</label><input type="file" accept=".json" id="actual"></details>
+<button class="primary" id="go" disabled>生成 Workspace</button>
+<small id="meta"></small><div id="error" role="alert"></div>
+<hr><details><summary>输入格式与判定规则</summary>
+<p>支持单会话 session_meta、task_started、task_complete、已完成的 FileChange 和配对的 function_call / function_call_output。可下载示例查看格式。</p>
+<p>任务包可含 trace、cut、terminal、writes、actual。按调用顺序比较 id、退出码和完整标准输出，或原始 output。回执缺失时不判通过。</p>
+<p>网页只模拟简单 cat 读取，不执行上传的 Shell 或 Python。外部回执由你提供，需确认来自该起点。文件数和回执一致均不能证明完整还原。</p>
+<button id="sample">下载示例 JSON</button></details>
+</aside>
+<section aria-live="polite">
+<div id="blank"><span>05　↶　02</span><h2>等待选择轨迹</h2><p>还没有轨迹？点击上方示例，查看一次恢复。</p><p>结果包含文件预览、缺失原因和逐条回执。</p></div>
+<div id="result" hidden>
+<div class="bar"><b id="title"></b><button class="primary" id="zip">下载 Workspace ZIP</button></div>
+<div id="stats"></div><div id="info"></div>
+<h3>文件预览</h3><div class="row"><button id="rest">逆向结果</button><button id="term">终点快照</button></div>
+<select id="paths" aria-label="预览文件"></select><pre id="body"></pre>
+<div class="bar"><b>工具回执核对</b><button id="report">导出核验清单</button></div>
+<small id="status"></small><div id="logs"></div>
+</div>
+</section></div>
+</main>
+<script>
+'use strict'
+const check=(v,m)=>{if(!v)throw Error(m)}
+const isStr=x=>typeof x==='string'
+const bytes=s=>new TextEncoder().encode(s)
+function safe(p,root=''){
+  check(isStr(p),'文件名必须为字符串')
+  if(root && p.startsWith(root+'/')) p=p.slice(root.length+1)
+  check(p && p.length<=512 && !/[\\:*?"<>|\x00-\x1f]/.test(p) &&
+    p.split('/').every(s=>s && !/[. ]$/.test(s) && !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(s)),'路径不在工作区内或不安全')
+  return p
+}
+function parseTrace(raw){
+  let rows=raw
+  if(isStr(raw)){
+    const s=raw.trim()
+    rows=s.startsWith('[')?JSON.parse(s):s.split(/\r?\n/).filter(x=>x.trim()).map((x,i)=>{
+      try{return JSON.parse(x)}catch{throw Error('JSONL 第 '+(i+1)+' 行解析失败')}
+    })
+  }
+  check(Array.isArray(rows)&&rows.length&&rows.length<=50000,'请提供 1–50000 行的 JSONL 轨迹')
+  let root='',turn=0,auto=0
+  const events=[],turns=new Set(),ends=new Set(),ids=new Map(),issues=[]
+  for(const row of rows){
+    const p=row.payload??row,t=p.type
+    if(t==='session_meta'){
+      check(!events.length&&!root&&isStr(p.cwd)&&p.cwd.startsWith('/'),'限单会话 POSIX 工作区')
+      root=p.cwd.replace(/\/+$/,'');check(root,'不支持根目录');continue
+    }
+    if(t==='task_started')auto++
+    const n=row.turn??auto
+    check(Number.isSafeInteger(n)&&n>=turn,'轮次缺失或顺序错误，请先合并时间线')
+    turn=n
+    if(t==='task_started')turns.add(n)
+    if(t==='task_complete')ends.add(n)
+    const item=p.item??p
+    if(item.type==='FileChange'||t==='patch_apply_end'){
+      if(item.status==='failed'||item.success===false){issues.push('存在失败的文件操作，需单独核验');continue}
+      if(item.status!=='completed'&&item.success!==true){issues.push('未确认的文件操作');continue}
+      const changes=Object.entries(item.changes??{})
+      if(!changes.length)issues.push('文件变更缺少详情')
+      for(let [key,v] of changes){
+        let path=safe(key,root),to=v.move_path?safe(v.move_path,root):null
+        events.push({turn,path,to,kind:v.type,body:v.content,diff:v.unified_diff,free:v.destination_existed===false})
+      }
+    }else if(['function_call','custom_tool_call'].includes(t)){
+      check(isStr(p.call_id)&&p.call_id&&!ids.has(p.call_id)&&isStr(p.name),'工具调用 ID 缺失或重复')
+      let args=p.arguments
+      if(isStr(args)){try{args=JSON.parse(args)}catch{args=null}}
+      const e={turn,kind:'call',id:p.call_id,name:p.name,cmd:args?.cmd,dir:args?.workdir}
+      ids.set(e.id,e);events.push(e)
+    }else if(['function_call_output','custom_tool_call_output'].includes(t)){
+      const e=ids.get(p.call_id)
+      check(e&&!e.result&&e.turn===n,'孤立、跨轮或重复的工具回执')
+      const match=isStr(p.output)&&p.output.match(/(?:^|\n)Process exited with code (-?\d+)\r?\n(?:[^\n]*\n)*?Output:\r?\n([\s\S]*)$/)
+      e.result=match?{code:Number(match[1]),stdout:match[2]}:isStr(p.output)?{output:p.output}:{unknown:true}
+    }else if(/tool|call|exec_command|patch_apply|shell|file_change/i.test(t||'')||/tool|command|patch|file_change/i.test(item.type||'')){
+      issues.push('需核对额外事件 '+t)
+    }
+  }
+  check(events.length<=10000&&events.length&&turn>0&&events.every(e=>e.turn>0),'没有带轮次的受支持文件变更或工具调用')
+  if(!turns.size)for(const e of events)turns.add(e.turn)
+  if([...turns].some(t=>!ends.has(t)))issues.push('缺少完整轮次结束标记')
+  return {events,root,turns:[0,...turns],last:turn,issues}
+}
+function patch(src,delta,back){
+  check(isStr(src)&&isStr(delta),'缺原文或补丁')
+  const lines=delta.split('\n'),a=src.match(/[^\n]*\n|[^\n]+$/g)||[],out=[]
+  let i=lines[0].startsWith('--- ')&&lines[1]?.startsWith('+++ ')?2:0,pos=0,hunks=0
+  if(lines.at(-1)==='')lines.pop()
+  while(i<lines.length){
+    const h=lines[i++].match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/)
+    check(h,'不支持的补丁头')
+    const left=[],right=[]
+    while(i<lines.length&&!lines[i].startsWith('@@ ')){
+      let l=lines[i++],s=l.slice(1)+'\n'
+      if(lines[i]==='\\ No newline at end of file'){s=l.slice(1);i++}
+      check(/^[+ -]/.test(l),'无效补丁')
+      if(l[0]!=='+')left.push(s)
+      if(l[0]!=='-')right.push(s)
+    }
+    check(left.length===Number(h[2]??1)&&right.length===Number(h[4]??1),'补丁行数错误')
+    let [from,to]=back?[right,left]:[left,right]
+    const start=Number(h[back?3:1])-(from.length?1:0),other=Number(h[back?1:3])-(to.length?1:0)
+    check(start>=pos&&start<=a.length&&out.length+start-pos===other&&from.every((s,j)=>s===a[start+j]),'补丁上下文不一致')
+    while(pos<start)out.push(a[pos++])
+    for(const s of to)out.push(s)
+    pos+=from.length;hunks++
+  }
+  check(hunks,'空补丁')
+  return out.join('')+a.slice(pos).join('')
+}
+function change(state,e,back){
+  const {kind,path,to,body,diff}=e
+  if(kind==='add'||kind==='delete'){
+    if((kind==='add')!==back){
+      check(!state.has(path)&&isStr(body),'缺少文件正文或目标已存在')
+      state.set(path,body)
+    }else{
+      check(state.has(path)&&(!isStr(body)||state.get(path)===body),'文件不存在或内容冲突')
+      if(kind==='add')check(isStr(body),'新增内容未知')
+      state.delete(path)
+    }
+    return
+  }
+  check(kind==='move'||kind==='update','无法解析的文件变更')
+  if(kind==='move')check(to,'缺少移动目标')
+  const from=back&&to?to:path,dest=!back&&to?to:path
+  check(state.has(from),'缺少源文件')
+  if(to)check(!state.has(dest)&&(!back||e.free),'重命名可能覆盖原文件')
+  const v=state.get(from)
+  const next=kind==='update'||diff?patch(v,diff,back):v
+  state.delete(from);state.set(dest,next)
+}
+function restore(input){
+  const {trace,cut,terminal,writes=[],actual}=input
+  check(actual==null||Array.isArray(actual),'无效回执')
+  const {events,root,turns,last,issues}=parseTrace(trace)
+  check(turns.includes(cut)&&cut<last,'切点应为终轮之前的已知轮次，0 代表会话前')
+  check(Array.isArray(writes)&&(!actual||Array.isArray(actual)),'writes 和 actual 必须为数组')
+  const end=terminal!=null,files=new Map(),gaps=new Set(),notes=new Set(issues)
+  if(end){
+    check(typeof terminal==='object'&&!Array.isArray(terminal),'终点须为文件名到文本的映射')
+    for(const [path,s] of Object.entries(terminal)){
+      check(isStr(s),'仅支持 UTF-8 文本文件');files.set(safe(path),s)
+    }
+  }
+  const after=events.filter(e=>e.turn>cut),calls=after.filter(e=>e.kind==='call')
+  const evidence=new Map()
+  for(const w of writes){
+    const call=calls.find(e=>e.id===w.call_id&&e.turn===w.turn)
+    if(w.turn<=cut)continue
+    check(call&&typeof w.created==='boolean','写入记录无法关联到调用')
+    const p=safe(w.path,root),list=evidence.get(call)||[]
+    check(!list.some(x=>x.path===p),'写入记录重复')
+    list.push({...w,path:p});evidence.set(call,list)
+  }
+  const tainted=new Set()
+  function apply(e,back){
+    try{
+      check(!tainted.has(e.path)&&!tainted.has(e.to),'依赖未恢复的文件')
+      change(files,e,back)
+    }catch(err){
+      for(const p of [e.path,e.to].filter(Boolean)){files.delete(p);tainted.add(p)}
+      gaps.add('第 '+e.turn+' 轮 '+e.path+' · '+err.message)
+    }
+  }
+  const simpleRead=e=>e.name==='exec_command'&&(!e.dir||e.dir===root)&&isStr(e.cmd)&&e.cmd.match(/^cat (?:-- )?([a-zA-Z0-9_./-]+)$/)
+  if(end){
+    const pending=new Set()
+    for(const e of after.slice().reverse()){
+      if(e.kind!=='call'){apply(e,true);continue}
+      for(const w of evidence.get(e)||[]){
+        if(w.created){
+          if(!files.has(w.path)&&!pending.has(w.path))gaps.add('缺少写入产物 '+w.path)
+          files.delete(w.path);pending.delete(w.path)
+        }else if(isStr(w.before)){
+          files.set(w.path,w.before);pending.delete(w.path)
+        }else{files.delete(w.path);pending.add(w.path)}
+      }
+    }
+    for(const p of pending)gaps.add('缺少覆盖前版本 '+p)
+  }else{
+    for(const e of events.filter(e=>e.turn<=cut)){
+      if(e.kind!=='call')apply(e,false)
+      else{
+        const m=simpleRead(e)
+        if(m&&e.result?.code===0&&!/truncated/i.test(e.result.stdout)){
+          const path=safe(m[1],root)
+          files.set(path,e.result.stdout);tainted.delete(path)
+        }else notes.add('切点前存在未解析命令，可能影响已知内容')
+      }
+    }
+    const seen=new Set()
+    for(const e of after){
+      if(e.kind==='delete'&&!seen.has(e.path)&&!files.has(e.path)&&isStr(e.body)&&!tainted.has(e.path)){
+        files.set(e.path,e.body);notes.add('删除前正文回填 · '+e.path+'，需确认期间无隐式写入')
+      }
+      for(const p of [e.path,e.to,...(evidence.get(e)||[]).map(w=>w.path)].filter(Boolean))seen.add(p)
+    }
+  }
+  const shadow=new Map(files),receipts=[],required=new Set(),produced=new Set()
+  const need=(p,mandatory=true)=>{
+    if(!produced.has(p))required.add(p)
+    if(mandatory&&!shadow.has(p))gaps.add('缺少输入 '+p)
+  }
+  for(const e of after){
+    if(e.kind!=='call'){
+      if(e.kind!=='add')need(e.path)
+      try{change(shadow,e,false)}catch(err){gaps.add('正向检查 '+e.path+' · '+err.message)}
+      produced.add(e.path);if(e.to)produced.add(e.to)
+      continue
+    }
+    let observed=null
+    const read=simpleRead(e)
+    if(read){
+      const p=safe(read[1],root);need(p,e.result?.code===0)
+      if(shadow.has(p))observed={id:e.id,code:0,stdout:shadow.get(p)}
+    }else{
+      const py=isStr(e.cmd)&&e.cmd.match(/^python3? (?:-B )?([\w./-]+\.py)$/)
+      if(py&&(!e.dir||e.dir===root)){
+        const path=safe(py[1],root);need(path)
+        for(const m of (shadow.get(path)||'').matchAll(/Path\(["']([^"'\n]+)["']\)\.(read_bytes|read_text|open|write_bytes|write_text)\(/g)){
+          const p=safe(m[1],root)
+          if(!m[2].startsWith('write'))need(p)
+          else if(!evidence.get(e)?.some(w=>w.path===p))notes.add('脚本可能写入 '+p+'，缺少写入记录')
+        }
+      }else notes.add('未解析工具副作用 · '+e.id)
+    }
+    for(const w of evidence.get(e)||[]){
+      if(!w.created&&!produced.has(w.path))need(w.path)
+      if(isStr(w.after))shadow.set(w.path,w.after)
+      else shadow.delete(w.path)
+      produced.add(w.path)
+    }
+    receipts.push(observed)
+  }
+  if(!end&&calls.some(e=>!simpleRead(e)))notes.add('最小依赖按静态路径推断，动态读写需复核')
+  if(!end&&!notes.has('切点前存在未解析命令，可能影响已知内容')&&
+    calls.every(e=>simpleRead(e)||(/^python3? (?:-B )?[\w./-]+\.py$/.test(e.cmd)))&&required.size){
+    for(const p of files.keys())if(!required.has(p))files.delete(p)
+  }
+  const checks=calls.map((e,i)=>{
+    const a=actual==null?receipts[i]:actual[i],r=e.result
+    const status=!r||r.unknown?'no_expected':!a?'pending':a.id!==e.id?'order_mismatch':
+      (isStr(r.output)?r.output===a.output:r.code===a.code&&r.stdout===a.stdout)?'match':'mismatch'
+    return {turn:e.turn,id:e.id,tool:e.name,status,expected:r??null,observed:a??null}
+  })
+  const extra=(actual?.length||0)>checks.length
+  if(extra)notes.add('存在多余回执')
+  const bad=extra||checks.some(x=>x.status.endsWith('mismatch'))
+  const matched=checks.length>0&&checks.every(x=>x.status==='match')
+  const replay=bad?'failed':!matched?'pending':gaps.size||issues.length?'review':'matched'
+  const names=new Set(),dirs=new Set()
+  for(const path of files.keys()){
+    const k=path.normalize('NFC').toLowerCase()
+    check(!names.has(k)&&!dirs.has(k),'文件路径冲突')
+    let dir=''
+    for(const part of k.split('/').slice(0,-1)){
+      dir=dir?dir+'/'+part:part
+      check(!names.has(dir),'文件夹与文件同名');dirs.add(dir)
+    }
+    names.add(k)
+  }
+  check(files.size<=2000,'文件过多')
+  return {mode:end?'terminal':'trace',cut,last,files:Object.fromEntries(files),required:[...required],gaps:[...gaps],notes:[...notes],checks,replay,source:actual==null?'virtual-read':'provided'}
+}
+if(typeof module!=='undefined')module.exports={restore,parseTrace,change,safe}
+
+// ZIP store, UTF-8. All file paths originate in restore().
+function archive(result){
+  const parts=[],catalog=[]
+  const {files,...report}=result
+  const table=Array.from({length:256},(_,n)=>{
+    for(let i=0;i<8;i++)n=(n>>>1)^((n&1)?0xedb88320:0)
+    return n
+  })
+  let offset=0
+  for(const [path,text] of [['VERIFY.json',JSON.stringify(report,null,2)],...Object.entries(files).map(([k,v])=>['workspace/'+safe(k),v])]){
+    const name=bytes(path),body=bytes(text)
+    let crc=-1
+    for(const b of body)crc=(crc>>>8)^table[(crc^b)&255]
+    const entry=new DataView(new ArrayBuffer(30))
+    const u=(i,v)=>entry.setUint16(i,v,true),l=(i,v)=>entry.setUint32(i,v,true)
+    l(0,0x04034b50);u(4,20);u(6,2048);u(12,33);l(14,~crc);l(18,body.length);l(22,body.length);u(26,name.length)
+    const central=new DataView(new ArrayBuffer(46))
+    central.setUint32(0,0x02014b50,true);central.setUint16(4,20,true)
+    new Uint8Array(central.buffer).set(new Uint8Array(entry.buffer,4),6)
+    central.setUint32(42,offset,true)
+    parts.push(entry,name,body);catalog.push(central,name)
+    offset+=30+name.length+body.length
+  }
+  const tail=new DataView(new ArrayBuffer(22))
+  tail.setUint32(0,0x06054b50,true)
+  tail.setUint16(8,catalog.length/2,true);tail.setUint16(10,catalog.length/2,true)
+  tail.setUint32(12,catalog.reduce((sum,item)=>sum+item.byteLength,0),true)
+  tail.setUint32(16,offset,true)
+  return new Blob([...parts,...catalog,tail],{type:'application/zip'})
+}
+
+const demos=[{"cut": 2, "trace": "{\"type\": \"session_meta\", \"turn\": 0, \"actor\": \"主线程\", \"payload\": {\"type\": \"session_meta\", \"cwd\": \"/workspace\", \"id\": \"SIM-01\"}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:01Z\", \"turn\": 1, \"actor\": \"主线程\", \"payload\": {\"type\": \"task_started\", \"turn_id\": \"turn-1\"}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:02Z\", \"turn\": 1, \"actor\": \"主线程\", \"payload\": {\"type\": \"item_completed\", \"item\": {\"type\": \"UserMessage\", \"content\": [{\"type\": \"text\", \"text\": \"请检查这批推理延迟的长尾数据的列名和样本量，先记下分析目标。\"}]}}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:03Z\", \"turn\": 1, \"actor\": \"主线程\", \"payload\": {\"type\": \"item_completed\", \"item\": {\"id\": \"SIM-01-edit-1\", \"type\": \"FileChange\", \"status\": \"completed\", \"changes\": {\"/workspace/notes.md\": {\"type\": \"add\", \"content\": \"# 推理延迟的长尾\\n\\n原始样本 80 条，列名为 请求编号,延迟_ms。\\n\"}}}}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:04Z\", \"turn\": 1, \"actor\": \"主线程\", \"payload\": {\"type\": \"task_complete\", \"turn_id\": \"turn-1\"}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:05Z\", \"turn\": 2, \"actor\": \"主线程\", \"payload\": {\"type\": \"task_started\", \"turn_id\": \"turn-2\"}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:06Z\", \"turn\": 2, \"actor\": \"主线程\", \"payload\": {\"type\": \"item_completed\", \"item\": {\"type\": \"UserMessage\", \"content\": [{\"type\": \"text\", \"text\": \"准备可复跑的分析脚本和配置，暂时使用全部 80 行，先不要生成结果。\"}]}}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:07Z\", \"turn\": 2, \"actor\": \"主线程\", \"payload\": {\"type\": \"item_completed\", \"item\": {\"id\": \"SIM-01-edit-2\", \"type\": \"FileChange\", \"status\": \"completed\", \"changes\": {\"/workspace/analyze.py\": {\"type\": \"add\", \"content\": \"import csv, json\\nfrom math import ceil, sqrt, dist, log\\nfrom statistics import mean, median, stdev, geometric_mean, quantiles, correlation, linear_regression\\nfrom pathlib import Path\\n\\ncfg = json.loads(Path(\\\"config.json\\\").read_bytes())\\nwith Path(\\\"data/input.csv\\\").open(encoding=\\\"utf8\\\", newline=\\\"\\\") as f:\\n    rows = list(csv.reader(f))[1:]\\npairs = [(float(a), float(b)) for a,b in rows[cfg[\\\"skip\\\"]:]]\\nx, y = map(list, zip(*pairs))\\nn = len(pairs)\\nq1, _, q3 = quantiles(y, n=4, method=\\\"inclusive\\\")\\nscore = sorted(y)[ceil(.95*n)-1]\\nanswer = {\\\"metric\\\": 'P95 / ms', \\\"count\\\": n, \\\"value\\\": round(score, 6)}\\nPath(\\\"result.json\\\").write_bytes((json.dumps(answer, ensure_ascii=False, indent=2)+\\\"\\\\n\\\").encode())\\nprint(f\\\"rows={n} score={score:.6f}\\\")\\n\"}, \"/workspace/config.json\": {\"type\": \"add\", \"content\": \"{\\n  \\\"skip\\\": 0,\\n  \\\"stage\\\": \\\"draft\\\"\\n}\\n\"}}}}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:08Z\", \"turn\": 2, \"actor\": \"主线程\", \"payload\": {\"type\": \"task_complete\", \"turn_id\": \"turn-2\"}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:09Z\", \"turn\": 3, \"actor\": \"主线程\", \"payload\": {\"type\": \"task_started\", \"turn_id\": \"turn-3\"}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:10Z\", \"turn\": 3, \"actor\": \"主线程\", \"payload\": {\"type\": \"item_completed\", \"item\": {\"type\": \"UserMessage\", \"content\": [{\"type\": \"text\", \"text\": \"把请求耗时按从小到大排列，取最近秩法的第 95 百分位。不要插值。把统计规则补到 notes.md。\"}]}}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:11Z\", \"turn\": 3, \"actor\": \"主线程\", \"payload\": {\"type\": \"item_completed\", \"item\": {\"id\": \"SIM-01-edit-3\", \"type\": \"FileChange\", \"status\": \"completed\", \"changes\": {\"/workspace/notes.md\": {\"type\": \"update\", \"unified_diff\": \"--- a\\n+++ b\\n@@ -1,3 +1,5 @@\\n # 推理延迟的长尾\\n \\n 原始样本 80 条，列名为 请求编号,延迟_ms。\\n+\\n+把请求耗时按从小到大排列，取最近秩法的第 95 百分位。不要插值。\\n\"}, \"/workspace/config.json\": {\"type\": \"update\", \"unified_diff\": \"--- a\\n+++ b\\n@@ -1,4 +1,4 @@\\n {\\n   \\\"skip\\\": 0,\\n-  \\\"stage\\\": \\\"draft\\\"\\n+  \\\"stage\\\": \\\"trial\\\"\\n }\\n\"}}}}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:12Z\", \"turn\": 3, \"actor\": \"主线程\", \"payload\": {\"type\": \"task_complete\", \"turn_id\": \"turn-3\"}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:13Z\", \"turn\": 4, \"actor\": \"主线程\", \"payload\": {\"type\": \"task_started\", \"turn_id\": \"turn-4\"}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:14Z\", \"turn\": 4, \"actor\": \"主线程\", \"payload\": {\"type\": \"item_completed\", \"item\": {\"type\": \"UserMessage\", \"content\": [{\"type\": \"text\", \"text\": \"用全部样本试算一次，记录脚本输出，核实计量单位为「P95 / ms」。\"}]}}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:15Z\", \"turn\": 4, \"actor\": \"主线程\", \"payload\": {\"type\": \"item_completed\", \"item\": {\"id\": \"SIM-01-edit-4\", \"type\": \"FileChange\", \"status\": \"completed\", \"changes\": {\"/workspace/notes.md\": {\"type\": \"update\", \"unified_diff\": \"--- a\\n+++ b\\n@@ -3,3 +3,4 @@\\n 原始样本 80 条，列名为 请求编号,延迟_ms。\\n \\n 把请求耗时按从小到大排列，取最近秩法的第 95 百分位。不要插值。\\n+试算范围为全部 80 条记录。\\n\"}}}}}\n{\"type\": \"response_item\", \"timestamp\": \"2026-01-01T09:00:16Z\", \"turn\": 4, \"actor\": \"主线程\", \"payload\": {\"type\": \"function_call\", \"call_id\": \"SIM-01-cmd-4\", \"name\": \"exec_command\", \"arguments\": \"{\\\"cmd\\\": \\\"python3 -B analyze.py\\\", \\\"workdir\\\": \\\"/workspace\\\"}\"}}\n{\"type\": \"response_item\", \"timestamp\": \"2026-01-01T09:00:17Z\", \"turn\": 4, \"actor\": \"主线程\", \"payload\": {\"type\": \"function_call_output\", \"call_id\": \"SIM-01-cmd-4\", \"output\": \"Process exited with code 0\\nOutput:\\nrows=80 score=60.919000\\n\"}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:18Z\", \"turn\": 4, \"actor\": \"主线程\", \"payload\": {\"type\": \"task_complete\", \"turn_id\": \"turn-4\"}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:19Z\", \"turn\": 5, \"actor\": \"主线程\", \"payload\": {\"type\": \"task_started\", \"turn_id\": \"turn-5\"}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:20Z\", \"turn\": 5, \"actor\": \"主线程\", \"payload\": {\"type\": \"item_completed\", \"item\": {\"type\": \"UserMessage\", \"content\": [{\"type\": \"text\", \"text\": \"前 3 行是预实验，请将它们排除，重新计算并写入 result.json。补充交付说明。保留原始输入。\"}]}}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:21Z\", \"turn\": 5, \"actor\": \"主线程\", \"payload\": {\"type\": \"item_completed\", \"item\": {\"id\": \"SIM-01-edit-5-config\", \"type\": \"FileChange\", \"status\": \"completed\", \"changes\": {\"/workspace/config.json\": {\"type\": \"update\", \"unified_diff\": \"--- a\\n+++ b\\n@@ -1,4 +1,4 @@\\n {\\n-  \\\"skip\\\": 0,\\n-  \\\"stage\\\": \\\"trial\\\"\\n+  \\\"skip\\\": 3,\\n+  \\\"stage\\\": \\\"final\\\"\\n }\\n\"}}}}}\n{\"type\": \"response_item\", \"timestamp\": \"2026-01-01T09:00:22Z\", \"turn\": 5, \"actor\": \"主线程\", \"payload\": {\"type\": \"function_call\", \"call_id\": \"SIM-01-cmd-5\", \"name\": \"exec_command\", \"arguments\": \"{\\\"cmd\\\": \\\"python3 -B analyze.py\\\", \\\"workdir\\\": \\\"/workspace\\\"}\"}}\n{\"type\": \"response_item\", \"timestamp\": \"2026-01-01T09:00:23Z\", \"turn\": 5, \"actor\": \"主线程\", \"payload\": {\"type\": \"function_call_output\", \"call_id\": \"SIM-01-cmd-5\", \"output\": \"Process exited with code 0\\nOutput:\\nrows=77 score=66.489000\\n\"}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:24Z\", \"turn\": 5, \"actor\": \"主线程\", \"payload\": {\"type\": \"item_completed\", \"item\": {\"id\": \"SIM-01-edit-5\", \"type\": \"FileChange\", \"status\": \"completed\", \"changes\": {\"/workspace/delivery.md\": {\"type\": \"add\", \"content\": \"# 推理延迟的长尾\\n\\n已排除前 3 条预实验记录。请查看 result.json 中的「P95 / ms」。\\n\"}}}}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:25Z\", \"turn\": 5, \"actor\": \"主线程\", \"payload\": {\"type\": \"task_complete\", \"turn_id\": \"turn-5\"}}\n", "terminal": {"analyze.py": "import csv, json\nfrom math import ceil, sqrt, dist, log\nfrom statistics import mean, median, stdev, geometric_mean, quantiles, correlation, linear_regression\nfrom pathlib import Path\n\ncfg = json.loads(Path(\"config.json\").read_bytes())\nwith Path(\"data/input.csv\").open(encoding=\"utf8\", newline=\"\") as f:\n    rows = list(csv.reader(f))[1:]\npairs = [(float(a), float(b)) for a,b in rows[cfg[\"skip\"]:]]\nx, y = map(list, zip(*pairs))\nn = len(pairs)\nq1, _, q3 = quantiles(y, n=4, method=\"inclusive\")\nscore = sorted(y)[ceil(.95*n)-1]\nanswer = {\"metric\": 'P95 / ms', \"count\": n, \"value\": round(score, 6)}\nPath(\"result.json\").write_bytes((json.dumps(answer, ensure_ascii=False, indent=2)+\"\\n\").encode())\nprint(f\"rows={n} score={score:.6f}\")\n", "config.json": "{\n  \"skip\": 3,\n  \"stage\": \"final\"\n}\n", "delivery.md": "# 推理延迟的长尾\n\n已排除前 3 条预实验记录。请查看 result.json 中的「P95 / ms」。\n", "notes.md": "# 推理延迟的长尾\n\n原始样本 80 条，列名为 请求编号,延迟_ms。\n\n把请求耗时按从小到大排列，取最近秩法的第 95 百分位。不要插值。\n试算范围为全部 80 条记录。\n", "result.json": "{\n  \"metric\": \"P95 / ms\",\n  \"count\": 77,\n  \"value\": 66.489\n}\n", "data/input.csv": "请求编号,延迟_ms\n1,11.829\n2,49.303\n3,58.436\n4,17.955\n5,22.778\n6,24.227\n7,30.937\n8,35.037\n9,23.824\n10,10.937\n11,18.581\n12,22.343\n13,35.672\n14,49.769\n15,9.112\n16,52.685\n17,14.462\n18,29.547\n19,11.854\n20,26.762\n21,23.526\n22,25.878\n23,19.074\n24,66.489\n25,30.046\n26,20.05\n27,30.404\n28,21.415\n29,9.229\n30,9.913\n31,18.053\n32,60.919\n33,22.427\n34,22.386\n35,19.518\n36,23.766\n37,16.428\n38,7.721\n39,21.443\n40,44.113\n41,37.273\n42,15.59\n43,24.732\n44,23.047\n45,29.818\n46,109.447\n47,23.069\n48,50.579\n49,5.029\n50,16.007\n51,9.873\n52,19.16\n53,22.465\n54,42.548\n55,25.317\n56,14.934\n57,19.012\n58,26.318\n59,8.54\n60,17.118\n61,34.952\n62,11.462\n63,28.97\n64,26.991\n65,11.224\n66,17.47\n67,21.323\n68,16.148\n69,18.196\n70,73.988\n71,22.427\n72,28.216\n73,25.141\n74,37.118\n75,17.533\n76,19.108\n77,67.829\n78,20.956\n79,20.195\n80,55.019\n"}, "writes": [{"turn": 4, "call_id": "SIM-01-cmd-4", "path": "result.json", "created": true}, {"turn": 5, "call_id": "SIM-01-cmd-5", "path": "result.json", "created": false}]}, {"cut": 2, "trace": "{\"type\": \"session_meta\", \"turn\": 0, \"actor\": \"主线程\", \"payload\": {\"type\": \"session_meta\", \"cwd\": \"/workspace\", \"id\": \"SIM-03\"}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:01Z\", \"turn\": 1, \"actor\": \"主线程\", \"payload\": {\"type\": \"task_started\", \"turn_id\": \"turn-1\"}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:02Z\", \"turn\": 1, \"actor\": \"主线程\", \"payload\": {\"type\": \"item_completed\", \"item\": {\"type\": \"UserMessage\", \"content\": [{\"type\": \"text\", \"text\": \"请检查这批显存预算与批量大小数据的列名和样本量，先记下分析目标。\"}]}}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:03Z\", \"turn\": 1, \"actor\": \"主线程\", \"payload\": {\"type\": \"item_completed\", \"item\": {\"id\": \"SIM-03-edit-1\", \"type\": \"FileChange\", \"status\": \"completed\", \"changes\": {\"/workspace/notes.md\": {\"type\": \"add\", \"content\": \"# 显存预算与批量大小\\n\\n原始样本 80 条，列名为 批量,峰值_MiB。\\n\"}}}}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:04Z\", \"turn\": 1, \"actor\": \"主线程\", \"payload\": {\"type\": \"task_complete\", \"turn_id\": \"turn-1\"}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:05Z\", \"turn\": 2, \"actor\": \"主线程\", \"payload\": {\"type\": \"task_started\", \"turn_id\": \"turn-2\"}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:06Z\", \"turn\": 2, \"actor\": \"主线程\", \"payload\": {\"type\": \"item_completed\", \"item\": {\"type\": \"UserMessage\", \"content\": [{\"type\": \"text\", \"text\": \"准备可复跑的分析脚本和配置，暂时使用全部 80 行，先不要生成结果。\"}]}}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:07Z\", \"turn\": 2, \"actor\": \"主线程\", \"payload\": {\"type\": \"item_completed\", \"item\": {\"id\": \"SIM-03-edit-2\", \"type\": \"FileChange\", \"status\": \"completed\", \"changes\": {\"/workspace/analyze.py\": {\"type\": \"add\", \"content\": \"import csv, json\\nfrom math import ceil, sqrt, dist, log\\nfrom statistics import mean, median, stdev, geometric_mean, quantiles, correlation, linear_regression\\nfrom pathlib import Path\\n\\ncfg = json.loads(Path(\\\"config.json\\\").read_bytes())\\nwith Path(\\\"data/input.csv\\\").open(encoding=\\\"utf8\\\", newline=\\\"\\\") as f:\\n    rows = list(csv.reader(f))[1:]\\npairs = [(float(a), float(b)) for a,b in rows[cfg[\\\"skip\\\"]:]]\\nx, y = map(list, zip(*pairs))\\nn = len(pairs)\\nq1, _, q3 = quantiles(y, n=4, method=\\\"inclusive\\\")\\nscore = max(a for a,b in pairs if b\u003c=8192)\\nanswer = {\\\"metric\\\": '最大批量', \\\"count\\\": n, \\\"value\\\": round(score, 6)}\\nPath(\\\"result.json\\\").write_bytes((json.dumps(answer, ensure_ascii=False, indent=2)+\\\"\\\\n\\\").encode())\\nprint(f\\\"rows={n} score={score:.6f}\\\")\\n\"}, \"/workspace/config.json\": {\"type\": \"add\", \"content\": \"{\\n  \\\"skip\\\": 0,\\n  \\\"stage\\\": \\\"draft\\\"\\n}\\n\"}}}}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:08Z\", \"turn\": 2, \"actor\": \"主线程\", \"payload\": {\"type\": \"task_complete\", \"turn_id\": \"turn-2\"}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:09Z\", \"turn\": 3, \"actor\": \"主线程\", \"payload\": {\"type\": \"task_started\", \"turn_id\": \"turn-3\"}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:10Z\", \"turn\": 3, \"actor\": \"主线程\", \"payload\": {\"type\": \"item_completed\", \"item\": {\"type\": \"UserMessage\", \"content\": [{\"type\": \"text\", \"text\": \"筛出峰值显存不超过 8192 MiB 的实验，给出可用的最大 batch size。把统计规则补到 notes.md。\"}]}}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:11Z\", \"turn\": 3, \"actor\": \"主线程\", \"payload\": {\"type\": \"item_completed\", \"item\": {\"id\": \"SIM-03-edit-3\", \"type\": \"FileChange\", \"status\": \"completed\", \"changes\": {\"/workspace/notes.md\": {\"type\": \"update\", \"unified_diff\": \"--- a\\n+++ b\\n@@ -1,3 +1,5 @@\\n # 显存预算与批量大小\\n \\n 原始样本 80 条，列名为 批量,峰值_MiB。\\n+\\n+筛出峰值显存不超过 8192 MiB 的实验，给出可用的最大 batch size。\\n\"}, \"/workspace/config.json\": {\"type\": \"update\", \"unified_diff\": \"--- a\\n+++ b\\n@@ -1,4 +1,4 @@\\n {\\n   \\\"skip\\\": 0,\\n-  \\\"stage\\\": \\\"draft\\\"\\n+  \\\"stage\\\": \\\"trial\\\"\\n }\\n\"}}}}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:12Z\", \"turn\": 3, \"actor\": \"主线程\", \"payload\": {\"type\": \"task_complete\", \"turn_id\": \"turn-3\"}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:13Z\", \"turn\": 4, \"actor\": \"主线程\", \"payload\": {\"type\": \"task_started\", \"turn_id\": \"turn-4\"}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:14Z\", \"turn\": 4, \"actor\": \"主线程\", \"payload\": {\"type\": \"item_completed\", \"item\": {\"type\": \"UserMessage\", \"content\": [{\"type\": \"text\", \"text\": \"用全部样本试算一次，记录脚本输出，核实计量单位为「最大批量」。\"}]}}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:15Z\", \"turn\": 4, \"actor\": \"主线程\", \"payload\": {\"type\": \"item_completed\", \"item\": {\"id\": \"SIM-03-edit-4\", \"type\": \"FileChange\", \"status\": \"completed\", \"changes\": {\"/workspace/notes.md\": {\"type\": \"update\", \"unified_diff\": \"--- a\\n+++ b\\n@@ -3,3 +3,4 @@\\n 原始样本 80 条，列名为 批量,峰值_MiB。\\n \\n 筛出峰值显存不超过 8192 MiB 的实验，给出可用的最大 batch size。\\n+试算范围为全部 80 条记录。\\n\"}}}}}\n{\"type\": \"response_item\", \"timestamp\": \"2026-01-01T09:00:16Z\", \"turn\": 4, \"actor\": \"主线程\", \"payload\": {\"type\": \"function_call\", \"call_id\": \"SIM-03-cmd-4\", \"name\": \"exec_command\", \"arguments\": \"{\\\"cmd\\\": \\\"python3 -B analyze.py\\\", \\\"workdir\\\": \\\"/workspace\\\"}\"}}\n{\"type\": \"response_item\", \"timestamp\": \"2026-01-01T09:00:17Z\", \"turn\": 4, \"actor\": \"主线程\", \"payload\": {\"type\": \"function_call_output\", \"call_id\": \"SIM-03-cmd-4\", \"output\": \"Process exited with code 0\\nOutput:\\nrows=80 score=52.000000\\n\"}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:18Z\", \"turn\": 4, \"actor\": \"主线程\", \"payload\": {\"type\": \"task_complete\", \"turn_id\": \"turn-4\"}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:19Z\", \"turn\": 5, \"actor\": \"主线程\", \"payload\": {\"type\": \"task_started\", \"turn_id\": \"turn-5\"}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:20Z\", \"turn\": 5, \"actor\": \"主线程\", \"payload\": {\"type\": \"item_completed\", \"item\": {\"type\": \"UserMessage\", \"content\": [{\"type\": \"text\", \"text\": \"前 5 行是预实验，请将它们排除，重新计算并写入 result.json。补充交付说明。归档时移除输入 CSV。\"}]}}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:21Z\", \"turn\": 5, \"actor\": \"主线程\", \"payload\": {\"type\": \"item_completed\", \"item\": {\"id\": \"SIM-03-edit-5-config\", \"type\": \"FileChange\", \"status\": \"completed\", \"changes\": {\"/workspace/config.json\": {\"type\": \"update\", \"unified_diff\": \"--- a\\n+++ b\\n@@ -1,4 +1,4 @@\\n {\\n-  \\\"skip\\\": 0,\\n-  \\\"stage\\\": \\\"trial\\\"\\n+  \\\"skip\\\": 5,\\n+  \\\"stage\\\": \\\"final\\\"\\n }\\n\"}}}}}\n{\"type\": \"response_item\", \"timestamp\": \"2026-01-01T09:00:22Z\", \"turn\": 5, \"actor\": \"主线程\", \"payload\": {\"type\": \"function_call\", \"call_id\": \"SIM-03-cmd-5\", \"name\": \"exec_command\", \"arguments\": \"{\\\"cmd\\\": \\\"python3 -B analyze.py\\\", \\\"workdir\\\": \\\"/workspace\\\"}\"}}\n{\"type\": \"response_item\", \"timestamp\": \"2026-01-01T09:00:23Z\", \"turn\": 5, \"actor\": \"主线程\", \"payload\": {\"type\": \"function_call_output\", \"call_id\": \"SIM-03-cmd-5\", \"output\": \"Process exited with code 0\\nOutput:\\nrows=75 score=52.000000\\n\"}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:24Z\", \"turn\": 5, \"actor\": \"主线程\", \"payload\": {\"type\": \"item_completed\", \"item\": {\"id\": \"SIM-03-edit-5\", \"type\": \"FileChange\", \"status\": \"completed\", \"changes\": {\"/workspace/delivery.md\": {\"type\": \"add\", \"content\": \"# 显存预算与批量大小\\n\\n已排除前 5 条预实验记录。请查看 result.json 中的「最大批量」。\\n\"}, \"/workspace/data/input.csv\": {\"type\": \"delete\", \"content\": \"批量,峰值_MiB\\n1,2369\\n2,2363\\n3,2485\\n4,2706\\n5,2701\\n6,2898\\n7,2995\\n8,3045\\n9,3273\\n10,3269\\n11,3484\\n12,3599\\n13,3643\\n14,3855\\n15,3868\\n16,3957\\n17,4099\\n18,4211\\n19,4400\\n20,4390\\n21,4632\\n22,4648\\n23,4796\\n24,4858\\n25,5030\\n26,5117\\n27,5291\\n28,5418\\n29,5437\\n30,5581\\n31,5752\\n32,5751\\n33,5959\\n34,6128\\n35,6133\\n36,6237\\n37,6466\\n38,6572\\n39,6611\\n40,6780\\n41,6821\\n42,6992\\n43,7071\\n44,7133\\n45,7349\\n46,7375\\n47,7474\\n48,7729\\n49,7737\\n50,7808\\n51,7956\\n52,8154\\n53,8272\\n54,8375\\n55,8396\\n56,8629\\n57,8610\\n58,8763\\n59,8830\\n60,9081\\n61,9092\\n62,9198\\n63,9392\\n64,9521\\n65,9520\\n66,9632\\n67,9791\\n68,9986\\n69,10022\\n70,10224\\n71,10239\\n72,10413\\n73,10435\\n74,10570\\n75,10754\\n76,10843\\n77,10968\\n78,11083\\n79,11193\\n80,11306\\n\"}}}}}\n{\"type\": \"event_msg\", \"timestamp\": \"2026-01-01T09:00:25Z\", \"turn\": 5, \"actor\": \"主线程\", \"payload\": {\"type\": \"task_complete\", \"turn_id\": \"turn-5\"}}\n"}]
+const $=id=>document.getElementById(id)
+let data=null,out=null,view={},rev=0
+const label={pending:'待实跑',no_expected:'缺原始输出',match:'一致',mismatch:'输出不符',order_mismatch:'调用顺序不符'}
+function download(name,b){
+  const a=document.createElement('a')
+  a.href=URL.createObjectURL(b);a.download=name;a.click()
+  setTimeout(()=>URL.revokeObjectURL(a.href),30000)
+}
+function json(name,v){download(name,new Blob([JSON.stringify(v,null,2)],{type:'application/json'}))}
+function reset(){
+  rev++;data=out=null;view={}
+  for(const id of ['src','end','actual','writes'])$(id).value=''
+  for(const id of ['error','meta','logs','info','body','paths'])$(id).textContent=''
+  $('cut').replaceChildren(new Option('请先选择轨迹',''));$('go').disabled=$('cut').disabled=true
+  $('blank').hidden=false;$('result').hidden=true
+}
+function showFiles(term){
+  view=term?data.terminal:out.files
+  $('rest').disabled=!term;$('term').disabled=term||data.terminal==null
+  $('paths').replaceChildren(...Object.keys(view).sort().map(p=>new Option(p,p)))
+  $('paths').onchange()
+}
+$('paths').onchange=()=>{$('body').textContent=view[$('paths').value]?.slice(0,20000)??'没有可预览的文件'}
+function show(){
+  $('result').hidden=true;$('blank').hidden=false;$('error').textContent=''
+  try{
+    const cut=Number($('cut').value)
+    out=restore({...data,cut})
+    $('title').textContent='第 '+out.last+' 轮 → 第 '+cut+' 轮　·　'+(out.mode==='trace'?'仅轨迹':'有终点')
+    $('stats').replaceChildren()
+    for(const [n,s] of [[Object.keys(out.files).length,'恢复文件'],[out.gaps.length,'缺口提示'],[out.checks.filter(x=>x.status==='match').length+' / '+out.checks.length,'回执一致']]){
+      const div=document.createElement('div'),b=document.createElement('b');b.textContent=n;div.append(b,s);$('stats').append(div)
+    }
+    $('info').replaceChildren()
+    for(const msg of [...out.gaps,...out.notes]){
+      const p=document.createElement('p');p.className='warn';p.textContent='· '+msg;$('info').append(p)
+    }
+    $('status').textContent=({matched:'逐条一致',failed:'核对失败',review:'需复核',pending:'待验证'})[out.replay]+'　·　'+(out.source==='provided'?'依据导入回执':'仅模拟简单读取，其他命令需要实跑回执')
+    $('logs').replaceChildren()
+    for(const c of out.checks){
+      const d=document.createElement('details'),s=document.createElement('summary'),p=document.createElement('pre')
+      s.textContent='第 '+c.turn+' 轮　'+c.id+'　·　'+label[c.status]
+      p.textContent=JSON.stringify(c,null,2);d.append(s,p);$('logs').append(d)
+    }
+    showFiles(false);$('result').hidden=false;$('blank').hidden=true
+  }catch(e){$('error').textContent=e.message}
+}
+function setup(v,name){
+  const {turns,last}=parseTrace(v.trace)
+  data=v
+  $('cut').replaceChildren(...turns.filter(t=>t<last).map(t=>new Option(t?'第 '+t+' 轮结束时':'会话开始前',t)))
+  $('cut').value=v.cut??turns.filter(t=>t<last).at(-1)
+  check($('cut').value!=='','切点无效')
+  $('go').disabled=$('cut').disabled=false
+  $('meta').textContent=name+' · 终轮 '+last
+  show()
+}
+async function loadFile(){
+  const version=++rev
+  $('result').hidden=true;$('blank').hidden=false;$('go').disabled=$('cut').disabled=true
+  $('error').textContent='';$('meta').textContent=''
+  try{
+    const fs=['src','end','actual','writes'].flatMap(id=>Array.from($(id).files))
+    check(fs.length<=2003&&fs.reduce((n,f)=>n+f.size,0)<=16777216,'文件过多或超过 16 MiB')
+    const decode=async f=>{const s=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(await f.arrayBuffer());check(!s.includes('\0'),'仅支持文本文件');return s}
+    const f=$('src').files[0]
+    if(!f)return
+    const trace=await decode(f)
+    let v={trace}
+    try{const t=JSON.parse(trace);if(t?.trace)v=t}catch{}
+    if($('end').files.length){
+      v.terminal=Object.create(null)
+      for(const file of $('end').files){
+        const p=safe(file.webkitRelativePath.split('/').slice(1).join('/'))
+        v.terminal[p]=await decode(file)
+      }
+    }
+    for(const id of ['actual','writes'])if($(id).files[0])v[id]=JSON.parse(await decode($(id).files[0]))
+    if(rev===version)setup(v,f.name)
+  }catch(e){if(rev===version)$('error').textContent=e.message}
+}
+for(const id of ['src','end','actual','writes'])$(id).onchange=loadFile
+$('src').onchange=()=>{for(const id of ['end','actual','writes'])$(id).value='';loadFile()}
+$('clear').onclick=reset;$('cut').onchange=$('go').onclick=show
+$('term').onclick=()=>showFiles(true);$('rest').onclick=()=>showFiles(false)
+$('report').onclick=()=>{const {files,...rest}=out;json('VERIFY.json',rest)}
+$('zip').onclick=()=>download('workspace-turn-'+out.cut+'.zip',archive(out))
+$('sample').onclick=()=>json('SIM-01.json',demos[0])
+for(const i of [0,1])$('d'+i).onclick=()=>{reset();setup(demos[i],i?'SIM-03':'SIM-01')}
+if(!isSecureContext&&location.protocol!=='file:'){
+  for(const e of document.querySelectorAll('input,button'))e.disabled=true
+  $('error').textContent='请通过 HTTPS 或本机地址访问'
+}
+</script></body></html>
