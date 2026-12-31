@@ -1213,16 +1213,68 @@ if(typeof module!=='undefined')module.exports={parseBash,bashRead,compareText}
 
 
 // Select evidence before looking at replay outcomes. Never seed a file with its future read response.
+// A command may preserve prior file evidence without being replayable.
+// Accept only exact forms with no shell expansion or file-writing options.
+function preservesFiles(command){
+ if(typeof command!=='string'||command.length>16384||/[\0\r\n$\\\x60#{}()]/.test(command))return false
+ const s=command.trim().replace(/(^|[ \t])2>(?:&1|\/dev\/null)(?=$|[\s;|&])/g,'$1')
+ if(!s||/[<>]|\|\||(^|[^&])&([^&]|$)/.test(s))return false
+ const parts=s.split(/&&|[;|]/)
+ if(parts.length>32)return false
+ return parts.every(part=>{
+  const [op,...args]=part.trim().split(/[ \t]+/)
+  const literal=x=>/^[-a-zA-Z0-9_./:=+@%,]+$/.test(x)
+  const file=x=>literal(x)&&!x.startsWith('-')||/^["'](?!-)[A-Za-z0-9_./*?+-]+["']$/.test(x)&&x[0]===x.at(-1)
+  if(op==='ls')return args.every(x=>file(x)||/^-[alhArtSF1d]+$/.test(x))
+  if(op==='find'){
+   if(!args.length||!file(args[0]))return false
+   for(let i=1;i<args.length;i++){
+    const opt=args[i]
+    if(opt==='-type'){if(!/^[fdl]$/.test(args[++i]||''))return false}
+    else if(opt==='-name'||opt==='-iname'){if(!args[i+1]||!file(args[++i]))return false}
+    else if(opt==='-maxdepth'||opt==='-mindepth'){if(!/^\d+$/.test(args[++i]||''))return false}
+    else if(!['-o','-a','-print'].includes(opt))return false
+   }
+   return true
+  }
+  if(op==='sort')return !args.length
+  if(op==='echo')return args.every(literal)
+  if(op==='cat')return args.length>0&&args.every(file)
+  if(op==='head'||op==='tail')return /^(?:-(?:n ?)?\d+)?$/.test(args.join(' '))
+  if(op==='date'||/^TZ=[\w/+.-]+$/.test(op)&&args.shift()==='date'){
+   const v=args.join(' ')
+   return !v||/^(['"])\+[%:A-Za-z0-9+ _.-]+\1$/.test(v)
+  }
+  return false
+ })
+}
+function benignTool(call,reply,plan){
+ if(call.name==='Read')return true
+ if(call.name==='Bash')return !!plan||preservesFiles(call.arguments?.command)
+ if(call.name==='Edit'&&!call.localText&&typeof reply==='string')
+  return /^<tool_use_error>(?:No changes to make: old_string and new_string are exactly the same\.|String to replace not found in file\.)/.test(reply)
+ return false
+}
+
+
 function minimal(run,cut){
  const root='/workspace', calls=run.trace.filter(e=>e.type==='function_call')
  const wm=new Map(run.writes.map(w=>[w.turn,w]))
  const normalized=new Map(run.trace.filter(e=>e.type==='function_call_output').map(e=>[e.call_id,e.output]))
  const before=new Map(), plan=new Map(), skipped=[],groups=new Map()
  const end=run.terminal
- const shell=new Map(), deps=new Map()
+ const shell=new Map(), deps=new Map(),preserved=new Set()
+ let firstUnknown=Infinity
+ const earliestWrites=new Map()
  for(const c of calls){
   const w=wm.get(c.turn),cmd=bashPlan(c)
   if(cmd)shell.set(c.turn,cmd)
+  const harmless=benignTool(c,normalized.get(c.call_id),cmd)
+  if(c.turn<=cut&&harmless&&!(c.name==='Read'&&isStr(c.completeRead)&&c.localText))preserved.add(c.turn)
+  if(c.turn>cut){
+   if(!harmless&&!w)firstUnknown=Math.min(firstUnknown,c.turn)
+   if(w&&!earliestWrites.has(w.path))earliestWrites.set(w.path,w)
+  }
   if(!cmd&&!c.localText){
    if(c.turn>cut)skipped.push({turn:c.turn,tool:c.name,reason:c.bash?.reason||(c.name==='Bash'?'不在支持的只读语法内，或旧包缺调用元数据':'未模拟')})
    continue
@@ -1239,11 +1291,17 @@ function minimal(run,cut){
    groups.get(p).push(c)
   }
  }
+ // An explicit pre-edit snapshot can witness the start only before any
+ // potentially mutating unknown tool. Never seed it with a later Read output.
+ const preimages=new Map()
+ if(!end)for(const [p,w] of earliestWrites){
+  if(!w.created&&isStr(w.before)&&w.turn<firstUnknown&&groups.get(p)?.[0]?.turn===w.turn)preimages.set(p,w.before)
+ }
  const created=[],unproven=[],unavailable=new Map()
  for(const [p,ops] of groups){
   const initial=ops[0],w=wm.get(initial.turn)
   if(w?.created){unavailable.set(p,'切点后新建');created.push(p)}
-  else if(!(before.get(p)||isStr(w?.before)||end&&Object.hasOwn(end,p))){
+  else if(!(before.get(p)||isStr(w?.before)||preimages.has(p)||end&&Object.hasOwn(end,p))){
    unavailable.set(p,'没有可用的切点正文证据');unproven.push(p)
   }
  }
@@ -1259,10 +1317,18 @@ function minimal(run,cut){
   for(const p of paths)plan.set(p,groups.get(p))
  }
  // A verified read-only command cannot invalidate previous content. It also cannot supply a future read to the cut.
- const base=verifyOne({...run,trace:run.trace.filter(e=>!(e.turn<=cut&&shell.has(e.turn)&&e.type.startsWith('function_call')))},cut)
+ const base=verifyOne({...run,trace:run.trace.filter(e=>!(preserved.has(e.turn)&&e.type.startsWith('function_call')))},cut)
  const start=new Map(),state=new Map(),bad=new Set(),issues=[],checks=[],changed=new Set()
  const issue=(p,why)=>{issues.push(why+' · '+p);bad.add(p)}
  for(const [p,ops] of plan){
+  if(preimages.has(p)){
+   if(Object.hasOwn(base.files,p)&&base.files[p]!==preimages.get(p)){issue(p,'切点历史与写前快照冲突');continue}
+   if(!Object.hasOwn(base.files,p)){
+    start.set(p,preimages.get(p));state.set(p,preimages.get(p))
+    base.provenance[p]='pre-edit-snapshot'
+    continue
+   }
+  }
   if(!Object.hasOwn(base.files,p)){issue(p,'未恢复出有证据的文件');continue}
   start.set(p,base.files[p]);state.set(p,base.files[p])
  }
@@ -1290,7 +1356,7 @@ function minimal(run,cut){
   }else if(c.name==='Read'){
    const first=q.offset??1,limit=q.limit??2000
    const lines=x.split('\n').slice(first-1,first-1+limit)
-   if(first<1||!lines.length||lines.some(l=>[...l].length>2000)){
+   if(!Number.isSafeInteger(first)||!Number.isSafeInteger(limit)||first<1||limit<=0||!lines.length){
     step.reason='读取范围需复核';issue(p,step.reason);continue
    }
    step.observed=lines.map((line,i)=>String(first+i)+'\t'+line).join('\n')
@@ -1310,7 +1376,15 @@ function minimal(run,cut){
    }
    state.set(p,y);changed.add(p)
   }
+  if(!isStr(step.expected)){
+   step.reason='原始回执缺失或非文本'
+   for(const key of paths)issue(key,step.reason)
+   continue
+  }
   step.comparison=step.lineRendering!==undefined?'crlf':compareText(c.name,step.observed,step.expected)
+  if(step.comparison==='mismatch'&&c.name==='Read'&&/(?:<persisted-output>|<output truncated>|\[\d+ (?:lines|tokens) omitted\])/i.test(step.expected)){
+   step.reason='原始读取回执可能截断';issue(p,step.reason);continue
+  }
   step.status=step.comparison==='mismatch'?'mismatch':'match'
   if(step.status!=='match')for(const key of paths)issue(key,'工具回执不符')
  }
@@ -1348,7 +1422,7 @@ function setBatch(task,name){
  $('batch').hidden=false
  $('summary').textContent=String(task.id??name)+' · '+report.length+' 条记录'
  $('counts').textContent='默认切点统计 · 一致 '+count('matched')+' / 不一致 '+count('failed')+' / 复核 '+count('review')+' / 无子集 '+count('pending')+' / 仅结构 '+count('structure')
- $('run').replaceChildren(...report.map((r,i)=>new Option('#'+r.seq+'　'+(names[r.status]||'仅结构')+'　'+r.paired+'/'+r.calls+' 回执',i)))
+ $('run').replaceChildren(...report.map((r,i)=>new Option('#'+r.seq+'　'+(names[r.status]||'仅结构')+'　核验一致 '+r.matched+'/'+r.checks,i)))
  for(const k of ['actual','writes','end','wsFile','chooseEnd','dropEnd'])$(k).disabled=true
  selectRun()
 }
@@ -1370,7 +1444,13 @@ function show(){
       if(out.replay==='pending')out.notes.push('无可核验的已有文本文件，本次仅完成结构核对。')
       if(!out.aligned)out.notes.push('原始记录与汇总不同，请核查来源。')
       if(data.normalization.format==='task-run')out.notes.push('任务包按调用数取中点，缺失数按包内实际记录统计，旧包可能已省略非文本回执。')
-      out.notes.push('跳过 '+out.skipped.length+' 次调用，未执行任何上传脚本。')
+      const total=out.checks.length+out.skipped.length
+      out.notes.unshift('切点后共 '+total+' 次调用，核验 '+out.checks.length+' 次，覆盖率 '+(100*out.checks.length/total).toFixed(1)+'%。未执行上传的脚本。')
+      if(out.skipped.length){
+       const stats=new Map()
+       for(const z of out.skipped)stats.set(z.reason,(stats.get(z.reason)||0)+1)
+       out.notes.push('跳过原因　'+[...stats].sort((a,b)=>b[1]-a[1]).map(([s,n])=>s+' × '+n).join('，'))
+      }
     }else if(data.normalization?.format==='atif'){
       out={files:{},partial:{},notes:['ATIF 只提供汇总视图，已完成结构归一化。需要原始 JSONL 才能核验恢复。'],gaps:[],checks:[],last:data.normalization.calls,cut,mode:'trace',replay:'pending'}
     }else{
@@ -1396,10 +1476,10 @@ function show(){
     $('logs').replaceChildren()
     for(const c of out.checks){
       const d=document.createElement('details'),s=document.createElement('summary'),p=document.createElement('pre')
-      s.textContent='第 '+c.turn+' 轮　'+c.id+'　·　'+label[c.status]
+      s.textContent='第 '+c.turn+' 步　'+(c.tool||c.id)+'　·　'+(c.reason||label[c.status])
       p.textContent=JSON.stringify(c,null,2);d.append(s,p);$('logs').append(d)
     }
-    if(data.workspaceInfo)out.workspaceInfo=data.workspaceInfo;showFiles(false);$('zip').disabled=!Object.keys(out.files).length;$('result').hidden=false;$('blank').hidden=true
+    if(data.inputName)out.inputName=data.inputName;if(data.workspaceInfo)out.workspaceInfo=data.workspaceInfo;showFiles(false);$('zip').disabled=!Object.keys(out.files).length;$('result').hidden=false;$('blank').hidden=true
   }catch(e){$('error').textContent=e.message}
 }
 function setup(v,name){
@@ -1413,7 +1493,7 @@ function setup(v,name){
    v.terminal?'内嵌终点 · '+Object.keys(v.terminal).length+' 个文件':'仅轨迹 · 未加载终点')
   const m=v.normalization
   $('norm').disabled=!m
-  $('format').textContent=m?(m.format+' · '+m.calls+' 次调用 · '+m.paired+' 条回执 · 缺失 '+(m.calls-m.paired)+' · 非文本 '+(m.nonText??'未知')+' · '+m.warnings.length+' 项提示。'+(m.unit==='tool_call'?'按工具调用编号。':'按原始轮次编号。')):'示例或既有任务包'
+  $('format').textContent=m?(m.format+' · '+m.calls+' 次调用 · '+m.paired+' 条已配对回执 · 缺失 '+(m.calls-m.paired)+' · 非文本 '+(m.nonText??'未知')+' · '+m.warnings.length+' 项提示。'+(m.unit==='tool_call'?'按工具调用编号。':'按原始轮次编号。')):'示例或既有任务包'
   $('cut').replaceChildren(...turns.filter(t=>t<last).map(t=>new Option(t?'第 '+t+' 轮结束时':'会话开始前',t)))
   $('cut').value=v.cut??turns.filter(t=>t<last).at(-1)
   check($('cut').value!=='','切点无效')
