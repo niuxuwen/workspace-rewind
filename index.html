@@ -64,11 +64,12 @@ code{word-break:break-all}
 <label for="chooseFolder">01　导入任务</label>
 <button type="button" id="chooseFolder">选择已解压的任务文件夹</button>
 <input type="file" webkitdirectory multiple id="sourceDir" hidden>
-<small>选择包含 solver 和 package 的任务目录，也可以选择上一级 tasks 目录。</small>
+<small>选择单个任务或多个 Harness 的日志目录。自动识别会话格式和同名终点，无法确定归属时可手动选择终点。</small>
 <label class="fileAlt" for="src">或选择轨迹文件 / 压缩包</label>
-<input id="src" type="file" accept=".json,.jsonl,.ndjson,.log,.txt,.zip,.gz,.tar,.tgz">
+<input id="src" type="file" accept=".json,.jsonl,.ndjson,.jsonlines,.jsonseq,.json-seq,.trace,.traj,.log,.txt,.zip,.gz,.tar,.tgz">
 <small>JSON / JSONL / NDJSON / ZIP / TAR / GZip</small>
 <div id="taskBox" hidden><label for="taskChoice" id="groupCount"></label><select id="taskChoice"></select></div>
+<details id="importInfo" hidden style="margin-top:10px;overflow-wrap:anywhere"><summary id="scanSummary"></summary><div id="scanList" style="max-height:210px;overflow:auto;font-size:13px;white-space:pre-wrap;padding:8px 0"></div></details>
 <p role="status" id="busy"></p>
 <section id="batch" hidden style="padding:12px;background:#eff7f6;border-radius:10px;margin-top:14px"><b id="summary"></b><p id="counts"></p><label for="run">查看任务内记录</label><select id="run"></select><button id="exportBatch">导出各轨迹当前切点报告</button></section><label for="cut">02　恢复到</label><select id="cut" disabled><option>请先选择轨迹</option></select><button id="defaultCut" hidden>恢复默认切点</button>
 <label for="wsFile">03　终点 Workspace（可选）</label>
@@ -100,6 +101,8 @@ code{word-break:break-all}
 <div id="sweepGrid"></div><div class="bar"><b id="sweepLocation"></b><button id="sweepExport">导出当前轨迹全节点 JSON</button></div>
 </div></div>
 <div id="blank"><span>05　↶　02</span><h2>从原始文件开始</h2>
+<p><b>混合目录</b>　支持原始会话、工具调用导出和一层嵌套压缩包。常见格式包括 Codex CLI 事件、OpenCode 消息与工具片段、Gemini CLI 的 toolCalls、Pi、OpenHands 动作和观察、LangChain 工具消息。只有结构或缺少必要证据时保留未核验状态。</p>
+<p><b>匹配终点</b>　可以放在同目录 workspace/，或为每条轨迹分别放置 a.jsonl 和 a.workspace/。重名候选不会自动绑定。点击导入详情查看来源与提示。不同运行请分目录保存。</p>
 <p><b>已解压的任务</b>　点「选择已解压的任务文件夹」，选中单个任务目录。网页会把其中的多条会话归到同一个任务下，分别匹配终点。</p>
 <p><b>全节点测试</b>　导入后点「测试当前轨迹」，依次核验从第 0 步到终点前一步的恢复结果。</p>
 <p><b>一批任务</b>　选择整个 tasks 文件夹或 tasks.zip，再从列表中切换任务。</p>
@@ -820,14 +823,20 @@ const TrajectoryNormalizer=(()=>{
   insist(root.startsWith('/')&&!root.split('/').includes('..'),'请指定有效 POSIX 根目录')
   trace.push({type:'session_meta',cwd:'/workspace',turn:0})
   let turn=0
-  for(const {id,name,args,source} of calls.values()){
+  for(const item of calls.values()){
+   const {id,source}=item
+   const alias=typeof harnessImport!=='undefined'&&format!=='atif'?harnessImport.alias(item.name,item.args,root,source.cwd):null
+   const name=alias?.name??item.name,args=alias?.args??item.args
    turn++
    const ans=results.get(id),meta=ans?.meta,q=args||{},p=pathWithin(q.file_path,root,source.cwd||root)
    const e={turn,type:'function_call',call_id:id,name,operation:operation(name),arguments:{...q},sourceIndex:source.index,cwd:source.cwd||root,actor:source.actor,timestamp:source.time}
+   if(alias){e.sourceTool=item.name;if(alias.cwd)e.cwd=alias.cwd}
    let text=outputText(ans?.reply)
    const rawText=text
    const tool=(format!=='atif'&&args?receiptFallback(name,q,p,root,ans,text,e):undefined)??meta?.tool
    const invalid=meta?.error||failedReceipt(tool)||failedReceipt(ans?.reply)
+   const rawRead=alias?.plain&&p&&!invalid&&ans?.source?.index>source.index&&str(text)&&text.length>0&&!tool&&!/^\d+\t|<tool_use_error>|<persisted-output>|output truncated|lines omitted|^error:/i.test(text)
+   if(rawRead){e.plainRead=true;e.receiptSource='plain-read'}
    if(!args)warnings.push('工具参数不可解析 '+id)
    if(name==='Bash'){
     let reason=''
@@ -836,15 +845,15 @@ const TrajectoryNormalizer=(()=>{
     else if(q.run_in_background||tool.isImage||tool.backgroundTaskId||tool.timedOutAfterMs)reason='非同步文本'
     else if(tool.persistedOutputPath||/<persisted-output>|output truncated|lines omitted|tokens truncated/i.test(tool.stdout))reason='原始输出不完整'
     else if(root!=='/workspace')reason='Bash 工作区未映射'
-    e.bash={cwd:source.cwd||root,complete:!reason,reason}
+    e.bash={cwd:e.cwd,complete:!reason,reason}
     if(!reason)text=tool.stdout
     known.clear()
-   }else if(p&&['Read','Write','Edit'].includes(name)&&obj(tool)&&!invalid&&str(text)&&
-    (name!=='Read'||tool.type==='text')&&(name!=='Write'||(['create','update'].includes(tool.type)&&str(q.content)))&&
+   }else if(p&&['Read','Write','Edit'].includes(name)&&(rawRead||obj(tool))&&!invalid&&str(text)&&
+    (name!=='Read'||rawRead||tool.type==='text')&&(name!=='Write'||(['create','update'].includes(tool.type)&&str(q.content)))&&
     (name!=='Edit'||str(q.old_string)&&str(q.new_string))){
     e.localText=true;e.arguments.file_path='/workspace/'+p
     if(name==='Read'){
-     const f=tool.file
+     const f=tool?.file
      if(f?.startLine===1&&f.numLines===f.totalLines&&str(f.content)&&f.content.split('\n').map((l,i)=>String(i+1)+'\t'+l).join('\n')===text){
       e.completeRead=f.content;known.set(p,f.content)
      }
@@ -1592,6 +1601,8 @@ function minimal(run,cut){
     continue
    }
    step.observed=result.output
+  }else if(c.name==='Read'&&c.plainRead){
+   step.observed=x
   }else if(c.name==='Read'){
    const first=q.offset??1,limit=q.limit??2000
    const lines=x.split('\n').slice(first-1,first-1+limit)
@@ -1951,7 +1962,7 @@ function setup(v,name){
    v.terminal?'内嵌终点 · '+Object.keys(v.terminal).length+' 个文件':'仅轨迹 · 未加载终点')
   const m=v.normalization
   $('norm').disabled=!m
-  $('format').textContent=m?(m.format+' · '+m.calls+' 次调用 · '+m.paired+' 条已配对回执 · 缺失 '+(m.calls-m.paired)+' · 非文本 '+(m.nonText??'未知')+' · '+m.warnings.length+' 项提示。'+(m.unit==='tool_call'?'按工具调用编号。':'按原始轮次编号。')):'示例或既有任务包'
+  $('format').textContent=m?((m.adapter?m.adapter+' / ':'')+m.format+' · '+m.calls+' 次调用 · '+m.paired+' 条已配对回执 · 缺失 '+(m.calls-m.paired)+' · 非文本 '+(m.nonText??'未知')+' · '+m.warnings.length+' 项提示。'+(m.unit==='tool_call'?'按工具调用编号。':'按原始轮次编号。')):'示例或既有任务包'
   $('cut').replaceChildren(...turns.filter(t=>t<last).map(t=>new Option(t?'第 '+t+(m?.unit==='tool_call'?' 步结束时':' 轮结束时'):'会话开始前',t)))
   $('cut').value=batch?batch.report[Number($('run').value)].cut:v.cut??turns.filter(t=>t<last).at(-1)
   check($('cut').value!=='','切点无效')
@@ -2193,69 +2204,353 @@ const WorkspaceInput=(()=>{
   if(v.actual){delete v.actual;v.recheck=true}
   return v
  }
- return {archiveFiles,archiveName,fromFolder,jsonFiles,attach,metadata,maxEntry}
+ return {archiveFiles,archiveName,fromFolder,jsonFiles,attach,metadata,maxEntry,expand}
 })()
 
 
 let catalog=null
 const W=WorkspaceInput
 function forgetCatalog(){
- catalog=null;$('taskBox').hidden=true;$('taskChoice').replaceChildren()
+ catalog=null;showDiscovery(null);$('scanList').textContent='';$('importInfo').open=false;$('taskBox').hidden=true;$('taskChoice').replaceChildren()
 }
-function isWS(n){return /(^|\/)(workspace|terminal|final_workspace|snapshot|workdir|repo)(\/|\.json$)/i.test(n)}
-function buildCatalog(files,folderName=''){
- const groups=new Map(),names=[...files.keys()]
- const logs=names.filter(p=>/(^|\/)agent\/sessions\/projects\/[^/]+\/[^/]+\.jsonl$/i.test(p))
- if(logs.length){
-  const dirs=new Map()
-  for(const [p,f] of files){
-   const i=p.lastIndexOf('/artifacts/workspace/')
-   if(p.startsWith('artifacts/workspace/')){if(!dirs.has(''))dirs.set('',new Map());dirs.get('').set(p.slice('artifacts/workspace/'.length),f);continue}
-   if(i<0)continue
-   const root=p.slice(0,i)
-   if(!dirs.has(root))dirs.set(root,new Map())
-   dirs.get(root).set(p.slice(i+'/artifacts/workspace/'.length),f)
+const endKey=/^(?:artifacts\/workspace|workspace|terminal|final[_-]?workspace|workspace[_-]?final|end[_-]?workspace|snapshot|workdir|repo|final|output\/workspace|outputs\/workspace|snapshots\/final)$/i
+const dirOf=n=>n.slice(0,n.lastIndexOf('/')+1)
+const leafOf=n=>n.slice(n.lastIndexOf('/')+1)
+const stemOf=n=>leafOf(n).replace(/(?:\.(?:jsonl?|ndjson|jsonlines|log|txt|trace|traj|jsonseq|json-seq))(?:\.gz)?$/i,'')
+const specialLog=/(^|\/)agent\/sessions\/projects\/[^/]+\/[^/]+\.jsonl$/i
+const archiveExt=/\.(?:zip|tar|tar\.gz|tgz)$/i
+const dataExt=/\.(?:jsonl?|ndjson|jsonlines|jsonseq|json-seq|log|txt|trace|traj)(?:\.gz)?$/i
+const reserved=/(^|\/)(?:node_modules|\.git|\.venv|venv|__pycache__|__MACOSX|\.cache|\.secrets|\.ssh|\.aws|\.sandbox|\.tmp)(\/|$)|(^|\/)\._/i
+function endpoint(n){
+ const base=leafOf(n).replace(/\.(?:json|zip|tar|tar\.gz|tgz)$/i,'')
+ return endKey.test(base)||/[._-](?:workspace|terminal|snapshot|final_workspace)$/i.test(base)
+}
+async function importText(entry,n){
+ if(!/\.gz$/i.test(n))return readEntry(entry)
+ check(entry.size<=W.maxEntry,'单份压缩日志过大')
+ const blob=new Blob([await entry.read()])
+ return W.metadata(await W.expand(blob,'gzip',W.maxEntry))
+}
+function showDiscovery(info){
+ const d=$('importInfo')
+ d.hidden=!info
+ if(!info)return
+ $('scanSummary').textContent=info.found+' 份文件已识别'+(info.notes.length?' · '+info.notes.length+' 项提示':' · 查看匹配详情')
+ $('scanList').textContent=[...info.notes,...info.entries].slice(0,500).join('\n')+
+  (info.notes.length+info.entries.length>500?'\n仅显示前 500 项':'')
+}
+async function buildCatalog(files,folderName='',active=()=>true){
+ const groups=new Map(),info={found:0,entries:[],notes:[]}
+ // Read one additional archive layer, preserving the boundary between runs.
+ let bytes=0,containers=0
+ const containerNames=new Set()
+ for(const [n,f] of [...files]){
+  if(!archiveExt.test(n)||reserved.test(n)||endpoint(n)||/(^|\/)(artifacts|packages?|verifier|workspaces?|terminals?|repo|snapshot|workdir|[^/]+[._-]workspace|final[_-]?workspace)(\/|$)/i.test(n))continue
+  check(active(),'已切换任务')
+  if(containers>=32||bytes+f.size>128*1024*1024){info.notes.push(n+' · 超过内层压缩包扫描上限，请单独导入');continue}
+  try{
+   bytes+=f.size;containers++
+   const entries=await W.archiveFiles(new File([await f.read()],leafOf(n)))
+   check(entries&&entries.size+files.size<=120000,'内层文件过多')
+   for(const [path,e] of entries)files.set(n+'/'+path,e)
+   containerNames.add(n)
+  }catch(err){info.notes.push(n+' · '+err.message.slice(0,135))}
+ }
+ const names=[...files.keys()].filter(n=>!reserved.test(n)&&!containerNames.has(n)).sort()
+ const index=new Map(),prefix=new Set(),roots=new Set(),special=[],generic=[]
+ const lower=x=>x.normalize('NFC').toLowerCase()
+ for(const n of names){
+  index.set(lower(n),n)
+  for(let k=n.indexOf('/');k>=0;k=n.indexOf('/',k+1))prefix.add(lower(n.slice(0,k+1)))
+  const m=specialLog.exec(n)
+  if(m){const root=n.slice(0,m.index+(m[1]?1:0));roots.add(root);special.push({n,root})}
+ }
+ const workspaces=new Map()
+ function getDir(key){
+  if(!workspaces.has(key)){
+   const ws=new Map(),depth=key.split('/').length-1
+   for(const [k,n] of index)if(k.startsWith(key))ws.set(n.split('/').slice(depth).join('/'),files.get(n))
+   workspaces.set(key,ws)
   }
-  for(const n of logs.sort()){
-   const root=n.startsWith('agent/sessions/projects/')?'':n.split('/agent/sessions/projects/')[0]
-   // A directory picker strips the selected task name before indexing.
-   // Group on the task, but always look up the terminal with the full run path.
-   const id=root.startsWith('solver/')||folderName==='solver'
-    ?folderName||'当前任务':root.split('/solver/')[0]||folderName||'当前任务'
-   if(!groups.has(id))groups.set(id,[])
-   groups.get(id).push({n,workspace:dirs.get(root),subset:true})
-  }
- }else{
-  const outside=names.filter(n=>!isWS(n)&&!/(^|\/)(\.git|node_modules|__pycache__)\//.test(n))
-  let traces=outside.filter(p=>/\.(jsonl|ndjson)$/i.test(p))
-  if(!traces.length)traces=outside.filter(p=>/(^|\/)(trace|trajectory|session|events|messages|history|rollout|conversation|records|task)([-_.][^/]*)?\.(json|txt|log)$/i.test(p))
-  if(!traces.length)traces=outside.filter(p=>/\.(json|txt|log)$/i.test(p)&&!/(^|\/)(writes|actual|config|package|manifest)\.json$/i.test(p))
-  if(!traces.length&&names.length===1)traces=names
-  check(traces.length&&traces.length<=1000,'未识别轨迹文件。请选择单份会话，或把 trace.jsonl 与 workspace 目录放在一起')
-  const byDir=new Map()
-  for(const n of traces.sort()){
-   const dir=n.slice(0,n.lastIndexOf('/')+1)
-   if(!byDir.has(dir))byDir.set(dir,[])
-   byDir.get(dir).push(n)
-  }
-  for(const [dir,list] of byDir){
-   for(const n of list){
-    const stem=n.replace(/\.[^.]+$/,'')
-    const candidates=[stem+'.workspace/',stem+'_workspace/',stem+'.workspace.json']
-    if(list.length===1)for(const base of [...new Set([dir,dir.replace(/(agent|traces|sessions)\/$/i,'')])]){
-     for(const key of ['artifacts/workspace/','workspace/','terminal/','final_workspace/','snapshot/','workdir/','repo/','workspace.json','terminal.json','snapshot.json'])candidates.push(base+key)
-    }
-    const matches=candidates.filter(p=>p.endsWith('/')?names.some(s=>s.startsWith(p)):files.has(p))
-    check(matches.length<=1,'发现多个候选 Workspace，请分别选择轨迹和终点')
-    const key=matches[0]
-    const id=byDir.size===1&&list.length===1?'当前记录':n
-    groups.set(id,[{n,workspace:key?.endsWith('/')?new Map([...files].filter(([p])=>p.startsWith(key)).map(([p,f])=>[p.slice(key.length),f])):null,json:key&&!key.endsWith('/')?key:null,ambiguous:!key&&list.length>1&&names.some(isWS)}])
+  return workspaces.get(key)
+ }
+ const add=(id,item)=>{
+  if(!groups.has(id))groups.set(id,[])
+  groups.get(id).push(item);info.found++
+  info.entries.push(item.n+' · '+(item.kind||'原生会话')+' → '+(item.key||'仅轨迹'))
+ }
+ const counts=new Map()
+ for(const {root} of special)counts.set(root,(counts.get(root)||0)+1)
+ const bind=(item,key)=>{
+  item.key=key
+  if(key.endsWith('/'))item.workspace=getDir(key)
+  else if(archiveExt.test(key))item.archive=index.get(key)
+  else item.json=index.get(key)
+ }
+ for(const {n,root} of special){
+  const id=root.startsWith('solver/')||folderName==='solver'?folderName||'当前任务':root.split('/solver/')[0].replace(/\/$/,'')||folderName||'当前任务'
+  const item={n,subset:true}
+  const keys=['artifacts/workspace/','workspace/','final_workspace/','workspace.json','workspace.zip'].map(k=>lower(root+k)).filter(k=>prefix.has(k)||index.has(k))
+  if(keys.length===1&&counts.get(root)===1)bind(item,keys[0])
+  else if(keys.length){item.ambiguous=true;info.notes.push(n+' · 终点归属不唯一，未绑定')}
+  add(id,item)
+ }
+ // Some OpenHands exports store one action or observation per numbered file.
+ const shards=new Map(),combined=new Set()
+ for(const n of names)if(/(^|\/)events\/\d+\.json$/i.test(n)&&!/(^|\/)(workspace|package|artifacts|verifier|node_modules)(\/|$)/i.test(n)){
+  const k=dirOf(n)
+  if(!shards.has(k))shards.set(k,[])
+  shards.get(k).push(n)
+ }
+ let shardBytes=0
+ for(const [dir,items] of shards){
+  if(items.length<2||items.length>10000)continue
+  const total=items.reduce((s,p)=>s+files.get(p).size,0)
+  if(total>W.maxEntry||shardBytes+total>128*1024*1024)continue
+  shardBytes+=total
+  const events=[]
+  try{
+   for(const n of items.sort((a,b)=>Number(stemOf(a))-Number(stemOf(b)))){
+    check(active(),'已切换任务')
+    const e=JSON.parse(await readEntry(files.get(n)))
+    if(!e||(!e.action&&!e.observation))break
+    events.push(e)
    }
+   if(events.length!==items.length||!events.some(e=>e.action)||!events.some(e=>e.observation))continue
+   const k=dir+'[events].json'
+   if(files.has(k))continue
+   const buf=new TextEncoder().encode(JSON.stringify(events))
+   files.set(k,{size:buf.length,read:async()=>buf})
+   items.forEach(n=>combined.add(n))
+   names.push(k)
+  }catch(err){if(!active())throw err}
+ }
+ const candidates=[]
+ let rollups=0
+ for(const n of names){
+  if(specialLog.test(n)||combined.has(n))continue
+  if(!dataExt.test(n)&&names.length!==1)continue
+  if(/(^|\/)(?:package|verifier|tests|\.git|node_modules|__pycache__|workspaces?|terminals?|snapshots?|workdir|repo|final|final[_-]?workspace|workspace[_-]?final|end[_-]?workspace|[^/]+[._-](?:workspace|terminal|snapshot|final_workspace))(\/|$)/i.test(n))continue
+  if(/(^|\/)artifacts\//i.test(n)&&!/(^|\/)(trajectory|trace|session|events|rollout)[_.-]/i.test(n))continue
+  if(endpoint(n)||/^(?:writes|actual|config|lock|manifest|package(?:-lock)?|verify|reward(?:-details)?|params|tsconfig|settings)\.json$/i.test(leafOf(n)))continue
+  const m=/^(.*?\/)?agent\/trajectory\.json$/i.exec(n)
+  if(m&&roots.has(m[1]||'')){rollups++;continue}
+  if(/(?:^|\/)(?:job|trial|rewardkit|test-stdout|test-stderr|claude-code)\.(log|txt)$/i.test(n)&&special.length)continue
+  candidates.push(n)
+ }
+ if(rollups)info.notes.push('已优先使用原始会话，省略同运行的 '+rollups+' 份 agent/trajectory.json 汇总。')
+ const priority=n=>/(^|\/)(session|trace|trajectory|rollout|events|chat|messages|history|conversation|record|run|agent|task)[_.-]/i.test(n)?0:/\.(jsonl|ndjson)(\.gz)?$/i.test(n)?1:2
+ candidates.sort((a,b)=>priority(a)-priority(b))
+ let scanned=0,total=0
+ for(const n of candidates){
+  check(active(),'已切换任务')
+  const e=files.get(n)
+  if(scanned>=1000||total>=192*1024*1024){info.notes.push('已达扫描上限，请将剩余日志分批导入');break}
+  if(e.size>W.maxEntry){info.notes.push(n+' · 超过 32 MiB，未读取');continue}
+  if(++scanned%10===1){
+   $('busy').textContent='正在识别日志 '+scanned+' / '+candidates.length
+   await new Promise(resolve=>setTimeout(resolve,0))
+  }
+  try{
+   const s=await importText(e,n);total+=Math.max(e.size,s.length)
+   const doc=await documentInput(s,active)
+   const m=doc.r?.normalization
+   generic.push({n,kind:m?.adapter||m?.format||'多条记录',embedded:!!doc.r?.terminal,task:!!doc.task})
+  }catch(err){
+   if(!active())throw err
+   info.notes.push(n+' · '+err.message.slice(0,135))
   }
  }
- check(groups.size,'未识别会话')
- return {groups,files}
+ if(!special.length&&!generic.length){
+  check(active(),'已切换任务')
+  showDiscovery(info)
+  throw Error('未找到有效轨迹。'+(info.notes[0]||'请选择包含工具调用记录的文件或目录。'))
+ }
+ const claims=new Map()
+ const collect=(i,key)=>{
+  if(!claims.has(key))claims.set(key,[])
+  claims.get(key).push(i)
+ }
+ for(const i of generic){
+  if(i.task||i.embedded)continue
+  const dir=dirOf(i.n),stem=stemOf(i.n)
+  const bases=new Set([dir])
+  const runDir=dir.replace(/(?:^|\/)(?:\.?(?:codex|claude|pi|gemini)\/)?(?:agent\/)?(?:sessions?|traces?|trajectories|logs?|rollouts?|chats?|events|history|records|agent|runs)(?:\/\d{2,4})*\/$/i,x=>x.startsWith('/')?'/':'')
+  bases.add(runDir)
+  const scoped=new Set(),common=new Set()
+  function find(group,path){
+   for(const ext of ['/','.json','.zip','.tar','.tgz','.tar.gz']){
+    const k=lower(path+ext)
+    if(ext==='/'?prefix.has(k):index.has(k))group.add(k)
+   }
+  }
+  for(const base of bases){
+   for(const part of ['workspace','terminal','snapshot','final_workspace']){
+    for(const sep of ['.','_','-'])find(scoped,base+stem+sep+part)
+    find(scoped,base+part+'/'+stem)
+    find(scoped,base+part+'s/'+stem)
+   }
+   for(const suffix of ['artifacts/workspace','workspace','terminal','snapshot','workdir','repo','final_workspace','final-workspace','finalWorkspace','workspace_final','workspace-final','end_workspace','final','output/workspace','outputs/workspace','snapshots/final'])find(common,base+suffix)
+  }
+  const matches=[...(scoped.size?scoped:common)]
+  if(matches.length===1)collect(i,matches[0])
+  else if(matches.length>1)i.ambiguous=true
+ }
+ const taken=new Set([...groups.values()].flat().map(i=>i.key).filter(Boolean))
+ for(const [key,owners] of claims){
+  if(owners.length===1&&!taken.has(key))bind(owners[0],key)
+  else owners.forEach(i=>i.ambiguous=true)
+ }
+ for(const item of generic.sort((a,b)=>a.n<b.n?-1:a.n>b.n?1:0)){
+  if(item.ambiguous)info.notes.push(item.n+' · 多条记录或多个终点，未自动绑定，请手动选择终点')
+  let id=item.n
+  while(groups.has(id))id+=' · 轨迹'
+  add(id,item)
+  if(item.embedded)info.entries[info.entries.length-1]=item.n+' · '+item.kind+' → 内嵌终点'
+ }
+ check(active(),'已切换任务')
+ showDiscovery(info)
+ return {groups,files,info}
 }
+// Adapt export envelopes to the paired call/result model, without executing commands.
+const harnessImport=(()=>{
+ const obj=v=>v!==null&&typeof v==='object'&&!Array.isArray(v)
+ const asArgs=a=>{if(typeof a==='string'){try{return JSON.parse(a)}catch{return null}}return a}
+ const error=v=>!!(v?.is_error||v?.isError||v?.error||v?.success===false||v?.stderr||v?.truncated||v?.interrupted||
+  ['failed','cancelled','error','aborted'].includes(v?.status)||[v?.exit_code,v?.exitCode,v?.returncode].some(n=>n!=null&&Number(n)!==0))
+ function adapt(raw){
+  if(!raw||raw.normalization||raw.schema_version||raw.format==='task-local-1')return {input:raw}
+  let a=Array.isArray(raw)?raw:null
+  const keys=['messages','events','records','history','conversation','turns','trajectory','trace','steps','items','data','calls','actions','contents','input','output'].filter(k=>Array.isArray(raw[k]))
+  if(keys.length===1)a=raw[keys[0]]
+  if(!a&&obj(raw)&&!keys.length&&(raw.tool||raw.tool_name||raw.tool_calls||raw.type==='assistant'||raw.type==='item.completed'||raw.type==='function_call'))a=[raw]
+  if(!a?.length||!a.every(obj))return {input:raw}
+  if(a.some(r=>r.type==='session_meta')&&a.some(r=>['task_started','task_complete','turn_aborted','patch_apply_end','FileChange'].includes(r.payload?.type??r.type)))return {input:raw}
+  check(a.length<=50000,'单份轨迹超过 50000 条记录')
+  const messages=[],ids=new Set(),warnings=[]
+  let label=''
+  const context=r=>({sessionId:r.sessionId??r.session_id??raw.sessionId??raw.session_id,cwd:r.cwd??raw.cwd,agentId:r.agentId??r.agent_id})
+  const call=(r,id,name,args)=>{
+   check(id!=null&&String(id)&&typeof name==='string'&&name,'调用缺少编号或工具名')
+   ids.add(String(id))
+   messages.push({...context(r),role:'assistant',tool_calls:[{id:String(id),function:{name,arguments:args??{}}}]})
+  }
+  const reply=(r,id,value,bad=false)=>{
+   check(id!=null,'工具回执缺少编号')
+   messages.push({...context(r),role:'tool',tool_call_id:String(id),content:value,is_error:bad||error(r)||error(value),toolUseResult:r.toolUseResult})
+  }
+  const both=(r,id,name,args,out,bad)=>{
+   call(r,id,name,args)
+   if(out!==undefined&&out!==null)reply(r,id,out,bad)
+  }
+  const result=(v)=>v?.content??v?.output??v?.result??v
+  if(a.some(r=>['item.started','item.completed'].includes(r.type)&&r.item)){
+   label='Codex CLI'
+   check(new Set(a.map(r=>r.thread_id).filter(Boolean)).size<=1,'多个 Codex 线程，请分文件导入')
+   const finished=new Set(a.filter(r=>r.type==='item.completed').map(r=>r.item?.id))
+   for(const [i,r] of a.entries()){
+    if(!obj(r.item))continue
+    if(r.type==='item.started'&&r.item.id!=null&&!finished.has(r.item.id)&&['command_execution','mcp_tool_call','tool_call'].includes(r.item.type)){
+     call(r,r.item.id,'incomplete:'+r.item.type,r.item.arguments??{command:r.item.command})
+     warnings.push('存在仅开始、没有完成记录的调用')
+    }
+    if(r.type!=='item.completed')continue
+    const x=r.item,id=x.id??('item-'+i)
+    if(x.type==='command_execution')both(r,id,'Bash',{command:x.command},x.aggregated_output,error(x)||x.status!=='completed')
+    else if(x.type==='mcp_tool_call')both(r,id,'mcp:'+String(x.server||'local')+'/'+x.tool,x.arguments,result(x.result),error(x)||error(x.result))
+    else if(['tool_call','file_change','web_search','dynamic_tool_call'].includes(x.type))both(r,id,x.type==='tool_call'?'cli:'+x.tool:x.type,x.arguments??x.input??{changes:x.changes},x.output??x.result,error(x))
+    else if(x.type==='error')warnings.push('CLI 含错误事件')
+   }
+  }else if(a.some(r=>Array.isArray(r.parts)&&r.parts.some(p=>p?.type==='tool'&&p.state))){
+   label='OpenCode'
+   for(const [i,r] of a.entries())for(const [j,x] of (r.parts||[]).entries()){
+    if(x?.type!=='tool')continue
+    const state=x.state||{}
+    both({...r,sessionId:r.info?.sessionID??r.sessionID},x.callID??x.id??(i+'-'+j),x.tool,state.input??x.input,state.output??state.error,state.status!=='completed'||error(state))
+   }
+  }else if(a.some(r=>Array.isArray(r.toolCalls)&&r.toolCalls.length)){
+   label='Gemini CLI'
+   for(const [i,r] of a.entries())for(const [j,x] of (r.toolCalls||[]).entries()){
+    const response=Array.isArray(x.result)&&x.result.length===1?x.result[0]?.functionResponse:x.result?.functionResponse
+    if(response)check((!response.name||response.name===x.name)&&(response.id==null||x.id==null||String(response.id)===String(x.id)),'Gemini 回执与调用不一致')
+    both(r,x.id??(i+'-'+j),x.name,x.args??x.arguments,result(response?.response??x.result),error(x)||error(response?.response))
+   }
+  }else if(a.some(r=>r.type==='message'&&(r.message?.role==='toolResult'||r.message?.content?.some?.(b=>b?.type==='toolCall')))){
+   label='Pi'
+   const header=a.find(r=>r.type==='session')
+   for(const row of a){
+    const m=row.message,r={...row,cwd:row.cwd??header?.cwd}
+    if(m?.role==='toolResult')reply(r,m.toolCallId,m.content,error(m))
+    else if(Array.isArray(m?.content))for(const x of m.content)if(x?.type==='toolCall')call(r,x.id,x.name,x.arguments)
+   }
+  }else if(a.some(r=>r.action&&typeof r.action==='string'&&r.args)&&a.some(r=>r.observation&&r.cause!=null)){
+   label='OpenHands'
+   for(const r of a){
+    if(typeof r.action==='string'&&r.args&&!['message','finish','think','change_agent_state'].includes(r.action))call(r,r.id,r.action==='run'?'Bash':r.action,r.args)
+    if(r.observation&&ids.has(String(r.cause)))reply(r,r.cause,r.content,r.observation==='error'||error(r.extras))
+   }
+  }else if(a.some(r=>['ai','tool','AIMessage','ToolMessage'].includes(r.type)&&(r.data?.tool_calls||r.tool_calls||r.tool_call_id||r.data?.tool_call_id))||a.some(r=>r.role==='assistant'&&r.tool_calls?.some?.(t=>t.name&&t.args&&!t.function))){
+   label='LangChain'
+   for(const row of a){
+    const r=row.data??row
+    if(r.tool_call_id!=null)reply(r,r.tool_call_id,r.content,error(r))
+    else for(const x of r.tool_calls??r.additional_kwargs?.tool_calls??[])call(r,x.id,x.name??x.function?.name,x.args??x.function?.arguments)
+   }
+  }else if(a.some(r=>['tool_call','tool_use','tool_result','tool_response'].includes(r.type))&&!a.some(r=>r.payload||r.message||r.role)){
+   label='工具事件'
+   for(const r of a){
+    if(['tool_call','tool_use'].includes(r.type))both(r,r.call_id??r.tool_call_id??r.id,r.name??r.tool??r.function?.name,r.arguments??r.args??r.input??r.function?.arguments,r.output??r.result,error(r))
+    if(['tool_result','tool_response'].includes(r.type))reply(r,r.call_id??r.tool_call_id??r.tool_use_id??r.id,r.content??r.output??r.result)
+   }
+  }else if(a.some(r=>r.type==='session_meta')&&a.some(r=>r.payload?.type==='function_call')&&!a.some(r=>['task_started','task_complete','turn_aborted','patch_apply_end','FileChange'].includes(r.payload?.type??r.type))){
+   label='Codex 无轮次日志'
+   const meta=a.filter(r=>r.type==='session_meta')
+   check(meta.length===1,'多个会话不能拼接')
+   const cwd=meta[0].payload?.cwd??meta[0].cwd
+   for(const r of a){
+    const x=r.payload??r
+    if(['function_call','custom_tool_call'].includes(x.type))call({cwd},x.call_id,x.name,x.arguments??{input:x.input})
+    if(['function_call_output','custom_tool_call_output'].includes(x.type))reply({cwd},x.call_id,x.output)
+   }
+   warnings.push('缺少原始轮次边界，按工具调用编号')
+  }else{
+   const wrap=keys.length===1&&['history','conversation','turns','actions','steps'].includes(keys[0])
+   let input=customRows(a)
+   if(input!==a)label='调用列表'
+   else if(!wrap)return {input:Array.isArray(raw)||keys.length?raw:a}
+   else input={messages:a}
+   for(const k of ['cut','root','cwd','sessionId','writes','actual'])if(Object.hasOwn(raw,k))input[k]=raw[k]
+   return {input,label}
+  }
+  check(ids.size,label+' 日志没有工具调用，无法重放')
+  const input={messages}
+  for(const k of ['cut','root','cwd','sessionId'])if(Object.hasOwn(raw,k))input[k]=raw[k]
+  return {input,label,warnings}
+ }
+ // Map only well-defined aliases and literal arguments. Unknown tools stay visible.
+ function alias(name,raw,root,cwd){
+  const q=asArgs(raw)
+  if(!obj(q))return
+  if(['bash','shell','shell_command','run_shell_command','exec_command','execute_command','terminal','Bash'].includes(name)){
+   const command=q.command??q.cmd
+   if(typeof command!=='string'||q.background||q.is_background||q.run_in_background)return
+   const dir=q.workdir??q.directory??q.cwd??cwd??root
+   if(typeof dir!=='string'||dir!==root&&!dir.startsWith(root+'/'))return
+   if(name==='Bash'&&command===q.command&&dir===(cwd??root))return
+   return {name:'Bash',args:{...q,command},cwd:dir}
+  }
+  const path=q.file_path??q.filePath??q.path
+  if(typeof path!=='string')return
+  if(['read_file','readFile','read','Read'].includes(name)){
+   if(name==='Read'&&q.file_path)return
+   return {name:'Read',args:{...q,file_path:path},plain:name!=='Read'&&['offset','limit','start','end','start_line','end_line','pages','range'].every(k=>q[k]===undefined)}
+  }
+  if(['write_file','writeFile','write','Write'].includes(name)&&typeof q.content==='string'&&!q.append)return {name:'Write',args:{...q,file_path:path}}
+  if(['edit_file','editFile','edit','Edit'].includes(name)&&typeof (q.old_string??q.oldString??q.oldText)==='string'&&typeof (q.new_string??q.newString??q.newText)==='string')
+   return {name:'Edit',args:{...q,file_path:path,old_string:q.old_string??q.oldString??q.oldText,new_string:q.new_string??q.newString??q.newText,replace_all:q.replace_all??q.replaceAll}}
+ }
+ return {adapt,alias}
+})()
 function customRows(raw){
  const rows=Array.isArray(raw)?raw:raw?.calls??raw?.steps
  if(raw?.schema_version||!Array.isArray(rows)||!rows.length||!rows.every(r=>r&&typeof r==='object'&&!r.type&&!r.role&&typeof (r.tool??r.tool_name??r.name)==='string'&&['arguments','args','input','parameters'].some(k=>Object.hasOwn(r,k))))return raw
@@ -2270,7 +2565,7 @@ function customRows(raw){
 }
 function parseDocument(s){
  try{return JSON.parse(s)}catch{}
- const rows=s.split(/\r?\n/).filter(x=>x.trim()).map((x,i)=>{
+ const rows=s.replace(/^\s*\x1e/,'').split(/\r?\n|\x1e/).filter(x=>x.trim()).map((x,i)=>{
   try{return JSON.parse(x)}catch{throw Error('未识别的轨迹，JSONL 第 '+(i+1)+' 条无效')}
  })
  return rows
@@ -2280,7 +2575,23 @@ async function readEntry(e){
  return W.metadata(await e.read())
 }
 async function documentInput(s,active){
- let obj=parseDocument(s)
+ let obj=typeof s==='string'?parseDocument(s):s
+ if(Array.isArray(obj)&&obj.length>0&&obj.every(v=>v&&!v.type&&!v.role&&!v.message&&!v.tool_calls&&['messages','trace','trajectory','events','calls'].filter(k=>Array.isArray(v[k])).length===1))obj={sessions:obj}
+ const bundles=Array.isArray(obj)?[]:['sessions','trajectories','runs','conversations'].filter(k=>Array.isArray(obj?.[k]))
+ if(bundles.length&&obj.format!=='task-local-1'&&!obj.normalization){
+  check(bundles.length===1&&!['trace','messages','events','terminal','workspace','snapshot','final_workspace'].some(k=>Object.hasOwn(obj,k)),'多会话文件需为各会话分别指定轨迹和终点')
+  const entries=obj[bundles[0]],runs=[]
+  check(entries.length>0&&entries.length<=1000,'仅支持 1–1000 条会话')
+  for(const [i,v] of entries.entries()){
+   check(v&&typeof v==='object'&&!['runs','sessions','trajectories','conversations'].some(k=>Array.isArray(v[k])),'不支持嵌套的会话集合')
+   const {r}=await documentInput(v,active)
+   check(r,'请单独选择任务包')
+   r.inputName=String(v.id??v.sessionId??v.session_id??('会话 '+(i+1)))
+   if(r.localTask)r.localTask.seq=i+1
+   runs.push(r)
+  }
+  return {task:{id:obj.id||'多会话记录',runs}}
+ }
  if(obj?.format==='task-local-1')return {task:TrajectoryNormalizer.normalizeTask(obj)}
  let embedded
  if(obj&&typeof obj==='object'&&!Array.isArray(obj)){
@@ -2288,7 +2599,10 @@ async function documentInput(s,active){
   check(aliases.length<=1,'输入同时包含多份终点，请只保留一份')
   if(aliases.length){embedded=obj[aliases[0]];delete obj[aliases[0]]}
  }
- const r=TrajectoryNormalizer.normalize(customRows(obj))
+ const {input,label,warnings}=harnessImport.adapt(obj)
+ const r=TrajectoryNormalizer.normalize(input)
+ if(label)r.normalization.adapter=label
+ if(warnings?.length)r.normalization.warnings.push(...new Set(warnings))
  if(embedded!=null&&!(Array.isArray(embedded)&&embedded.length===0)&&!(typeof embedded==='object'&&Object.keys(embedded).length===0)){
   const saved=r.actual
   await W.attach(r,W.jsonFiles(embedded,r.normalization.root),{prefix:'',label:'内嵌 Workspace',active})
@@ -2315,8 +2629,10 @@ async function importSource(f,version){
    return documentInput(W.metadata(new Uint8Array(await f.arrayBuffer())),active)
   }
   const folderName=$('sourceDir').files[0]?.webkitRelativePath.split('/')[0]||''
-  catalog=buildCatalog(files,folderName)
-  $('taskChoice').replaceChildren(...[...catalog.groups].map(([k,a],i)=>new Option(k+' · '+a.length+' 条',i)))
+  const found=await buildCatalog(files,folderName,active)
+  if(!active())return {}
+  catalog=found
+  $('taskChoice').replaceChildren(...[...catalog.groups].map(([k,a],i)=>new Option(k+' · '+(a[0].kind||a.length+' 条'),i)))
   $('taskBox').hidden=catalog.groups.size===1
   $('groupCount').textContent=catalog.groups.size+' 组 · '+[...catalog.groups.values()].reduce((n,g)=>n+g.length,0)+' 条候选轨迹'
  }
@@ -2330,20 +2646,36 @@ async function importSource(f,version){
   $('busy').textContent='读取 '+(runs.length+1)+' / '+list.length+' 条记录'
   const entry=files.get(name)
   total+=entry.size;check(total<=128*1024*1024,'本任务过大，请分组导入')
-  const result=await documentInput(await readEntry(entry),active)
+  let result
+  try{result=await documentInput(await importText(entry,name),active)}
+  catch(err){
+   if(!active()||list.length===1)throw err
+   catalog.info.notes.push(name+' · 导入失败，已跳过 · '+err.message.slice(0,130))
+   showDiscovery(catalog.info);continue
+  }
   if(result.task){check(list.length===1,'请单独选择任务包');return result}
   const r=result.r
-  if(item.ambiguous)r.normalization.warnings.push('多份轨迹共用同一目录，未自动绑定未标明归属的 Workspace')
-  if(item.workspace||item.json){
-   check(!r.terminal,'会话已内嵌终点，请移除重复的 Workspace')
-   const ws=item.workspace||W.jsonFiles(JSON.parse(await readEntry(files.get(item.json))),r.normalization.root)
-   await W.attach(r,ws,{label:item.subset?'同次运行的终点':'包内 Workspace',subset:item.subset,prefix:'',active})
-   total+=Object.values(r.terminal).reduce((n,s)=>n+s.length,0)
+  if(item.ambiguous)r.normalization.warnings.push('终点归属不唯一，未自动绑定，请手动选择终点 Workspace')
+  if(item.workspace||item.json||item.archive){
+   if(r.terminal)r.normalization.warnings.push('保留内嵌终点，未使用目录中的其他 Workspace')
+   else try{
+    let ws=item.workspace
+    if(item.archive){
+     const e=files.get(item.archive);check(e.size<=128*1024*1024,'内层终点压缩包过大')
+     ws=await readWorkspace(new File([await e.read()],leafOf(item.archive)),r.normalization.root)
+    }else if(item.json)ws=W.jsonFiles(JSON.parse(await readEntry(files.get(item.json))),r.normalization.root)
+    await W.attach(r,ws,{label:(item.subset?'同次运行的终点':'包内终点')+' '+item.key,subset:item.subset,prefix:item.archive?undefined:'',active})
+    total+=Object.values(r.terminal).reduce((n,s)=>n+s.length,0)
+   }catch(err){
+    if(!active())throw err
+    r.normalization.warnings.push('终点未载入，按仅轨迹处理 · '+err.message)
+   }
   }
   if(r.localTask)r.localTask.seq=runs.length+1
   r.inputName=name
   runs.push(r)
  }
+ check(runs.length,'未找到可用的会话，请查看导入详情')
  return list.length===1&&(!list[0].subset||!list[0].workspace)?{r:runs[0]}:{task:{id,runs}}
 }
 async function loadFile(){
