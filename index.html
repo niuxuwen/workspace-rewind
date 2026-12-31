@@ -30,7 +30,9 @@ pre{white-space:pre-wrap;word-break:break-word;overflow:auto;max-height:320px;pa
 code{word-break:break-all}
 @media(max-width:780px){.grid{grid-template-columns:1fr}section,aside{padding:16px}main{margin-top:12px}.bar{gap:8px}#blank{padding:28px 0}}
 [hidden]{display:none!important}#busy,#groupCount{color:#086e68;font-weight:600}#batch,#format,#meta{overflow-wrap:anywhere}
-#chooseFolder{margin:7px 0}#chooseFolder,#chooseEnd,#dropEnd{font-size:13px;padding:7px 10px}#taskBox{padding:3px 12px 8px;background:#f2f7fb;border-radius:9px}
+#chooseFolder{display:block;width:100%;margin:8px 0;color:white;background:#086e68;border-color:#086e68;font-weight:600;min-height:44px}
+#chooseFolder:hover{background:#005851}.fileAlt{font-weight:400;color:#52677a;font-size:13px;margin-top:12px}
+#chooseEnd,#dropEnd{font-size:13px;padding:7px 10px}#taskBox{padding:3px 12px 8px;background:#f2f7fb;border-radius:9px}
 #blank p{max-width:520px;margin:10px auto;text-align:left}#blank h2{margin-bottom:23px}#wsNote{font-size:13px;overflow-wrap:anywhere;padding:8px 12px;background:#f2f7fb;border-radius:8px;margin-top:9px}
 </style></head><body>
 <main>
@@ -39,10 +41,13 @@ code{word-break:break-all}
 <div class="row"><button id="d0">示例 01 · 有终点</button><button id="d1">示例 03 · 仅轨迹</button></div></div>
 <div class="grid"><aside>
 <div class="bar"><b>恢复设置</b><button id="clear">清空</button></div>
-<label for="src">01　轨迹或完整任务包</label>
+<label for="chooseFolder">01　导入任务</label>
+<button type="button" id="chooseFolder">选择已解压的任务文件夹</button>
+<input type="file" webkitdirectory multiple id="sourceDir" hidden>
+<small>选择包含 solver 和 package 的任务目录，也可以选择上一级 tasks 目录。</small>
+<label class="fileAlt" for="src">或选择轨迹文件 / 压缩包</label>
 <input id="src" type="file" accept=".json,.jsonl,.ndjson,.log,.txt,.zip,.gz,.tar,.tgz">
 <small>JSON / JSONL / NDJSON / ZIP / TAR / GZip</small>
-<div class="row"><button id="chooseFolder">打开任务文件夹</button><input type="file" webkitdirectory multiple id="sourceDir" hidden></div>
 <div id="taskBox" hidden><label for="taskChoice" id="groupCount"></label><select id="taskChoice"></select></div>
 <p role="status" id="busy"></p>
 <section id="batch" hidden style="padding:12px;background:#eff7f6;border-radius:10px;margin-top:14px"><b id="summary"></b><p id="counts"></p><label for="run">查看任务内记录</label><select id="run"></select><button id="exportBatch">导出整任务核对报告</button></section><label for="cut">02　恢复到</label><select id="cut" disabled><option>请先选择轨迹</option></select>
@@ -63,7 +68,8 @@ code{word-break:break-all}
 </aside>
 <section aria-live="polite">
 <div id="blank"><span>05　↶　02</span><h2>从原始文件开始</h2>
-<p><b>有完整任务包</b>　直接选择 tasks.zip 或解压后的任务文件夹。切换任务时，会自动查找每条会话对应的终点。</p>
+<p><b>已解压的任务</b>　点「选择已解压的任务文件夹」，选中单个任务目录。网页会把其中的多条会话归到同一个任务下，分别匹配终点。</p>
+<p><b>一批任务</b>　选择整个 tasks 文件夹或 tasks.zip，再从列表中切换任务。</p>
 <p><b>轨迹和文件分开保存</b>　先选会话日志，再选择终点目录、压缩包或 JSON 快照。缺少终点时，可先检查轨迹中保留的证据。</p>
 <p><b>自定义打包</b>　把 trace.jsonl 和 workspace/ 放在同一目录，压缩为 ZIP。多份记录请分别建子目录。</p>
 <p>支持 Claude Code、Codex、ATIF、OpenAI Chat / Responses、Anthropic、Gemini 以及包含工具名、参数和回执的调用列表。缺少文件证据时只核对结构。</p></div>
@@ -1448,7 +1454,9 @@ const WorkspaceInput=(()=>{
     check(!seen.has(parent),'文件与目录冲突 · '+p);dirs.add(parent)
    }
    check(seen.size<120000,'包内文件过多')
-   seen.add(k);files.set(p,{size,read})
+   seen.add(k)
+   // Read local file metadata only for entries selected for reconstruction.
+   files.set(p,typeof size==='function'?{get size(){return size()},read}:{size,read})
   }
   return {files,put}
  }
@@ -1558,7 +1566,7 @@ const WorkspaceInput=(()=>{
  }
  function fromFolder(fs){
   const {files,put}=index()
-  for(const f of fs)put(f.webkitRelativePath?f.webkitRelativePath.split('/').slice(1).join('/'):f.name,f.size,async()=>new Uint8Array(await f.arrayBuffer()))
+  for(const f of fs)put(f.webkitRelativePath?f.webkitRelativePath.split('/').slice(1).join('/'):f.name,()=>f.size,async()=>new Uint8Array(await f.arrayBuffer()))
   return files
  }
  function jsonFiles(input,root){
@@ -1657,7 +1665,7 @@ function forgetCatalog(){
  catalog=null;$('taskBox').hidden=true;$('taskChoice').replaceChildren()
 }
 function isWS(n){return /(^|\/)(workspace|terminal|final_workspace|snapshot|workdir|repo)(\/|\.json$)/i.test(n)}
-function buildCatalog(files){
+function buildCatalog(files,folderName=''){
  const groups=new Map(),names=[...files.keys()]
  const logs=names.filter(p=>/(^|\/)agent\/sessions\/projects\/[^/]+\/[^/]+\.jsonl$/i.test(p))
  if(logs.length){
@@ -1672,7 +1680,10 @@ function buildCatalog(files){
   }
   for(const n of logs.sort()){
    const root=n.startsWith('agent/sessions/projects/')?'':n.split('/agent/sessions/projects/')[0]
-   const id=root.split('/solver/')[0]||'当前任务'
+   // A directory picker strips the selected task name before indexing.
+   // Group on the task, but always look up the terminal with the full run path.
+   const id=root.startsWith('solver/')||folderName==='solver'
+    ?folderName||'当前任务':root.split('/solver/')[0]||folderName||'当前任务'
    if(!groups.has(id))groups.set(id,[])
    groups.get(id).push({n,workspace:dirs.get(root),subset:true})
   }
@@ -1765,7 +1776,8 @@ async function importSource(f,version){
    check(f.size<=W.maxEntry,'轨迹文件超过 32 MiB')
    return documentInput(W.metadata(new Uint8Array(await f.arrayBuffer())),active)
   }
-  catalog=buildCatalog(files)
+  const folderName=$('sourceDir').files[0]?.webkitRelativePath.split('/')[0]||''
+  catalog=buildCatalog(files,folderName)
   $('taskChoice').replaceChildren(...[...catalog.groups].map(([k,a],i)=>new Option(k+' · '+a.length+' 条',i)))
   $('taskBox').hidden=catalog.groups.size===1
   $('groupCount').textContent=catalog.groups.size+' 组 · '+[...catalog.groups.values()].reduce((n,g)=>n+g.length,0)+' 条候选轨迹'
@@ -1806,7 +1818,7 @@ async function loadFile(){
   check(f||demoIndex!==null,'请先选择交互轨迹，或点击上方示例')
   const result=f?await importSource(f,version):{r:{...demos[demoIndex]}}
   if(rev!==version)return
-  if(result.task){setBatch(result.task,f.name);return}
+  if(result.task){setBatch(result.task,f.webkitRelativePath?.split('/')[0]||f.name);return}
   const v=result.r
   const w=$('wsFile').files[0]
   const changed=w||$('end').files.length||$('writes').files.length
@@ -1828,7 +1840,7 @@ async function loadFile(){
    check(!$('writes').files.length&&!$('actual').files.length,'仅 Codex 支持补充文件')
    v.localTask={...v.localTask,aligned:v.localTask?.aligned??true,terminalCount:Object.keys(v.terminal||{}).length}
   }
-  if(rev===version)setup(v,f?f.name:demoIndex?'SIM-03':'SIM-01')
+  if(rev===version)setup(v,f?f.webkitRelativePath?.split('/')[0]||f.name:demoIndex?'SIM-03':'SIM-01')
  }catch(e){if(rev===version)$('error').textContent=e.message}
  finally{if(rev===version)$('busy').textContent=''}
 }
