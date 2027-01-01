@@ -82,7 +82,7 @@ code{word-break:break-all}
 <button class="primary" id="go" disabled>生成 Workspace</button>
 <button id="norm" disabled>下载归一化 JSON</button><p style="overflow-wrap:anywhere" id="format"></p><small style="overflow-wrap:anywhere" id="meta"></small><div id="error" role="alert"></div>
 <hr><details><summary>输入格式与判定规则</summary>
-<p>Claude Code 默认按一次工具调用一步，按规则模拟 Read、Write、Edit、只读 Bash 和少量 Python 文本读取。新建文件须有终点正文或后续读取作证。缺少工具元数据时可使用配对的文本回执。含空格的 Shell 路径请加引号或转义空格。不会运行上传的任意脚本。Codex 保留源轮次。Codex 支持单会话 session_meta、task_started、task_complete、已完成的 FileChange 和配对的 function_call / function_call_output。可下载示例查看格式。</p>
+<p>Claude Code 默认按一次工具调用一步，按规则模拟 Read、Write、Edit、只读 Bash 组合命令、部分 Python 文本与 JSON/JSONL 读取。新建文件须有终点正文或后续读取作证。缺少工具元数据时可使用配对的文本回执。含空格的 Shell 路径请加引号或转义空格。支持 grep、sed、head 等组合读取，以及部分 Python 内联脚本的字段提取和切片。输出顺序不一致会标出差异。不会运行上传的任意脚本。Codex 保留源轮次。Codex 支持单会话 session_meta、task_started、task_complete、已完成的 FileChange 和配对的 function_call / function_call_output。可下载示例查看格式。</p>
 <p>单条日志和单份 JSON 上限 32 MiB。TAR / GZip 解压上限 128 MiB，ZIP 可按需读取较大的任务包。工作区仅核验 UTF-8 文本，每条会话最多 2000 项、32 MiB。JSON 快照接受路径到正文的映射，或 files 数组，每项包含 path 和 content。任务包可含 trace、cut、terminal、writes、actual。按调用顺序比较 id、退出码和完整标准输出，或原始 output。回执缺失时不判通过。</p>
 <p>网页在内存中模拟简单读取、移动、复制、删除与字面量写入，不执行上传的 Shell 或 Python。前缀文件仅含已知行，清单会标记。外部回执由你提供，需确认来自该起点。文件数和回执一致均不能证明完整还原。</p>
 <button id="sample">下载示例 JSON</button></details>
@@ -1191,7 +1191,422 @@ function replayPath(name,dir){
  const relative=parts.join('/')
  return relative.length<=512?relative:null
 }
+// Bounded read-only command language. No process, dynamic code, or redirection.
+// Preserve shell quoting. Reject the whole invocation on unknown grammar.
+const readCommands=(()=>{
+ const limit=4*1024*1024, cache=new WeakMap()
+ const need=(x,msg)=>{if(!x)throw Error(msg||'不支持此命令组合')}
+ const lines=x=>x?x.replace(/\n$/,'').split('\n'):[]
+ function shellTokens(s){
+  const parts=[];let words=[],w='',inWord=false,q='',bytes=0
+  function endWord(){
+   if(!inWord)return
+   need(words.length<64);words.push(w);inWord=false;w=''
+  }
+  for(let i=0;i<s.length;i++){
+   const c=s[i]
+   if(q&&c===q){q='';continue}
+   if(q==="'"){w+=c;continue}
+   if(c==='\\'){
+    const d=s[++i];need(d!==undefined)
+    if(d==='\n')continue
+    if(q&&!['"','\\','$','\x60'].includes(d))w+='\\'
+    w+=d;inWord=true;continue
+   }
+   need(c!=='$'&&c!=='\x60')
+   if(q){w+=c;continue}
+   if(c==="'"||c==='"'){q=c;inWord=true;continue}
+   if(c===' '||c==='\t'){endWord();continue}
+   if(!inWord&&s.startsWith('2>/dev/null',i)&&(!s[i+11]||/[\s|&;]/.test(s[i+11]))){i+=10;continue}
+   if('|&;\n'.includes(c)){
+    endWord()
+    if(c==='\n'&&!words.length)continue
+    need(words.length&&parts.length<32)
+    let sep=c
+    if(c==='&'){need(s[++i]==='&');sep='&&'}
+    parts.push({words,sep});words=[];continue
+   }
+   need(!'<>*?~()[]{}#!'.includes(c))
+   inWord=true;w+=c
+  }
+  need(!q);endWord()
+  if(words.length)parts.push({words,sep:null})
+  else need(parts.length&&parts.at(-1).sep===';')
+  return parts
+ }
+ function pattern(s,flags){
+  need(s&&s.length<=512)
+  const F=flags.includes('F'),E=flags.includes('E'),ic=flags.includes('i')
+  need(!(F&&E))
+  const alts=F?[s]:s.split(E?'|':'\\|')
+  need(alts.length<=40)
+  return alts.map(t=>{
+   const begin=!F&&t.startsWith('^'),end=!F&&t.endsWith('$')&&!t.endsWith('\\$')
+   if(begin)t=t.slice(1)
+   if(end)t=t.slice(0,-1)
+   let lit=''
+   for(let j=0;j<t.length;j++){
+    let c=t[j]
+    if(!F&&c==='\\'){
+     c=t[++j];need(c&&'.*[]^$\\'.includes(c))
+    }else if(!F)need(!(E?'.*[^$+?(){}':'.*[^$').includes(c))
+    lit+=c
+   }
+   need(lit.length||begin&&end)
+   return {lit:ic?lit.toLowerCase():lit,begin,end}
+  })
+ }
+ function compile(s,cwd){
+  const paths=new Set(),ops=[]
+  let dir=cwd,stdin=false
+  for(const {words,sep} of shellTokens(s)){
+   const [op,...args]=words
+   if(op==='cd'){
+    need(!!sep)
+    need(!stdin&&sep==='&&'&&args.length===1)
+    const arg=args[0].replace(/\/$/,'')
+    if(arg==='/workspace'||arg==='.')dir=arg==='.'?dir:arg
+    else {const p=replayPath(arg,dir);need(p);dir='/workspace/'+p}
+    continue
+   }
+   const a={op,sep,stdin,files:[]}
+   function file(name){
+    const p=replayPath(name,dir);need(p&&paths.size<32)
+    a.files.push({name,p});paths.add(p)
+   }
+   if(op==='echo'){
+    need(!stdin&&!args[0]?.startsWith('-')&&!args.some(x=>x.includes('\\')))
+    a.text=args.join(' ')+'\n'
+   }else if(op==='grep'){
+    let literal=false
+    a.flags='';a.before=a.after=0
+    while(args.length){
+     const v=args.shift()
+     if(!literal&&v==='--'){literal=true;continue}
+     if(!literal&&/^-[nFErRhHicvl]+$/.test(v)){a.flags+=v.slice(1);continue}
+     if(!literal&&/^-[ABC]\d{0,3}$/.test(v)){
+      const n=v.slice(2)||args.shift();need(/^\d{1,3}$/.test(n))
+      if(v[1]!=='A')a.before=+n
+      if(v[1]!=='B')a.after=+n
+      continue
+     }
+     need(literal||!v.startsWith('-'))
+     if(a.term===undefined)a.term=v
+     else file(v)
+    }
+    need(!a.flags.includes('h')||!a.flags.includes('H'))
+    need(!stdin||!/[rRlH]/.test(a.flags));need(!a.term?.includes('\n'))
+    a.tests=pattern(a.term,a.flags)
+   }else if(op==='cat'){
+    if(args[0]==='-n'){a.number=true;args.shift()}
+    if(args[0]==='--')args.shift()
+    for(const v of args)file(v)
+   }else if(op==='head'||op==='tail'){
+    a.n=10
+    if(args[0]?.startsWith('-')){
+     const v=args.shift(),n=v==='-n'?args.shift():v.replace(/^-(?:n)?/,'')
+     need(/^\d{1,6}$/.test(n));a.n=+n
+    }
+    if(args[0]==='--')args.shift()
+    if(args.length)file(args.shift())
+    need(args.length===0)
+   }else if(op==='sed'){
+    need(args.shift()==='-n'&&args.length)
+    a.ranges=args.shift().split(';').map(v=>{
+     const m=v.match(/^([1-9]\d{0,6})(?:,([1-9]\d{0,6}|\$))?p$/)
+     need(m);return [+m[1],m[2]==='$'?Infinity:+(m[2]||m[1])]
+    })
+    need(a.ranges.length<=16)
+    if(args.length)file(args.shift())
+    need(!args.length)
+   }else if(op==='wc'){
+    a.flags=''
+    while(args.length&&/^-[cl]+$/.test(args[0]))a.flags+=args.shift()
+    need(a.flags.length)
+    if(args[0]==='--')args.shift()
+    for(const v of args)file(v)
+   }else if(op==='sort'){
+    need(stdin&&(!args.length||args.length===1&&args[0]==='-u'))
+    a.unique=!!args.length
+   }else if(op==='uniq'){
+    need(stdin&&!args.length)
+   }else return null
+   if(op!=='echo')need(stdin?!a.files.length:a.files.length)
+   ops.push(a);stdin=sep==='|'
+  }
+  return paths.size?{extra:'compound',paths:[...paths],ops}:null
+ }
+ function grep(a,inputs){
+  const f=a.flags,num=f.includes('n'),ic=f.includes('i'),inv=f.includes('v')
+  const filename=!f.includes('h')&&(f.includes('H')||inputs.length>1)
+  let out='',found=false,previous=false
+  for(const {name,x} of inputs){
+   need(x.length<=limit&&x.length*a.tests.length<=limit*8)
+   const rows=lines(x)
+   need(rows.length<=180000,'输入行数超限')
+   const hits=rows.map(row=>{
+    const s=ic?row.toLowerCase():row
+    return inv!==a.tests.some(({lit,begin,end})=>begin?(end?s===lit:s.startsWith(lit)):end?s.endsWith(lit):s.includes(lit))
+   })
+   const count=hits.filter(Boolean).length
+   if(count)found=true
+   if(f.includes('l')){if(count)out+=name+'\n';continue}
+   if(f.includes('c')){out+=(filename?name+':':'')+count+'\n';continue}
+   let last=-1
+   for(let i=0;i<hits.length;i++)if(hits[i]){
+    const lo=Math.max(0,i-a.before),hi=Math.min(hits.length-1,i+a.after)
+    if(previous&&(last<0||last+1<lo)&&(a.before||a.after))out+='--\n'
+    for(let j=Math.max(last+1,lo);j<=hi;j++){
+     const sep=hits[j]?':':'-'
+     out+=(filename?name+sep:'')+(num?(j+1)+sep:'')+rows[j]+'\n'
+     need(out.length<=limit,'命令输出超限')
+    }
+    last=hi;previous=true
+   }
+  }
+  return {out,ok:found}
+ }
+ function run(plan,state){
+  let result='',pipe='',cost=0
+  for(const a of plan.ops){
+   const inputs=a.stdin?[{x:pipe,name:''}]:a.files.map(({p,name})=>({x:state.get(p),name}))
+   for(const v of inputs){
+    need(typeof v.x==='string'&&!v.x.includes('\0'),'缺少文本输入')
+    cost+=v.x.length;need(cost<=limit*4,'处理量超出限制')
+   }
+   let out='',ok=true
+   if(a.op==='grep')({out,ok}=grep(a,inputs))
+   else if(a.op==='echo')out=a.text
+   else if(a.op==='wc'){
+    const counts=inputs.map(({x,name})=>({name,l:(x.match(/\n/g)||[]).length,c:new TextEncoder().encode(x).length}))
+    const multiple=counts.length>1
+    const total=counts.reduce((t,v)=>({name:'total',c:t.c+v.c,l:t.l+v.l}),{c:0,l:0})
+    const width=multiple?String(total.c).length:a.flags.includes('l')&&a.flags.includes('c')?(a.stdin?7:String(total.c).length):0
+    if(multiple)counts.push(total)
+    for(const r of counts)out+=['l','c'].filter(k=>a.flags.includes(k)).map(k=>String(r[k]).padStart(width)).join(' ')+(r.name?' '+r.name:'')+'\n'
+   }else{
+    const x=inputs.map(v=>v.x).join('')
+    need(x.length<=limit);const rows=x.match(/[^\n]*\n|[^\n]+$/g)||[]
+    need(rows.length<200000,'输入行数超限')
+    if(a.op==='cat')out=a.number?rows.map((v,i)=>String(i+1).padStart(6)+'\t'+v).join(''):x
+    if(a.op==='head')out=rows.slice(0,a.n).join('')
+    if(a.op==='tail')out=a.n?rows.slice(-a.n).join(''):''
+    if(a.op==='sed')for(let i=0;i<rows.length;i++)for(const [lo,hi]of a.ranges)if(i+1>=lo&&i+1<=hi){out+=rows[i];need(out.length<=limit)}
+    if(a.op==='sort'||a.op==='uniq'){
+     let v=lines(x)
+     if(a.op==='sort'){need(!/[^\x20-\x7e\n\t]/.test(x),'无法确认排序语言环境');v.sort()}
+     if(a.unique||a.op==='uniq')v=v.filter((l,i)=>i===0||l!==v[i-1])
+     out=v.length?v.join('\n')+'\n':''
+    }
+   }
+   need(out.length<=limit,'命令输出超限')
+   if(a.sep==='|'){pipe=out;continue}
+   result+=out;need(result.length<=limit,'命令输出超限')
+   if(!ok&&(a.sep==='&&'||a===plan.ops.at(-1)))return {error:'grep 未命中，无法确认退出状态'}
+  }
+  return {output:result}
+ }
+ function explain(plan,got,expected){
+  if(got.length+expected.length>262144)return '命令输出不符'
+  const norm=x=>{const t=x.replace(/\r\n/g,'\n');let i=0,j=t.length;while(t[i]==='\n')i++;while(j>i&&t[j-1]==='\n')j--;return t.slice(i,j)}
+  const a=norm(got),b=norm(expected)
+  if(a.trim()===b.trim())return '不一致 · 输出首尾空白有差异'
+  const x=a.split('\n'),y=b.split('\n')
+  if(x.length===y.length&&x.length<=12000){
+   const sorted=y.slice().sort();if(x.slice().sort().every((v,i)=>v===sorted[i]))return '不一致 · 输出行相同，顺序不同'
+   if(plan.ops?.some(o=>o.op==='grep')){
+    const names=new Set(plan.ops.flatMap(o=>o.files.map(f=>f.name)))
+    const drop=v=>{const j=v.indexOf(':');return j>0&&names.has(v.slice(0,j))?v.slice(j+1):v}
+    if(x.every((v,i)=>drop(v)===drop(y[i])))return '不一致 · grep 输出的文件名前缀不同'
+   }
+  }
+  let i=0;while(x[i]===y[i]&&i<x.length)i++
+  return '命令输出不一致 · 首处差异在第 '+(i+1)+' 行'
+ }
+ return {compile,run,cache,explain}
+})()
+
+
+// Interpret a small read-only subset. Uploaded expressions never reach JS or Python execution.
+const pythonReads=(()=>{
+ function ok(v){if(!v)throw Error('unsupported')}
+ const num=v=>{ok(Number.isSafeInteger(v));return v}
+ const str=v=>{ok(typeof v==='string');return v}
+ const seq=v=>{if(typeof v==='string')return Array.from(v);ok(Array.isArray(v));return v}
+ function display(v){
+  if(typeof v==='string')return v
+  if(v===true||v===false||v===null)return v===null?'None':v?'True':'False'
+  return String(num(v))
+ }
+ function parse(cmd,cwd){
+  const s=cmd.trim(),hd=s.match(/^python3?[ \t]+(?:-[ \t]*)?<<\s*(['"]?)(\w+)\1[ \t]*\n([\s\S]+)\n\2$/)
+  let src
+  if(hd){
+   src=hd[3];ok(hd[1]||!/[\x60$\\]/.test(src))
+  }else{
+   const m=s.match(/^python3?[ \t]+-c[ \t]+(['"])([\s\S]*)\1$/);ok(m)
+   src=m[2]
+   if(m[1]==="'")ok(!src.includes("'"))
+   else{ok(!/["$\x60]/.test(src.replace(/\\["$\\\x60]/g,'')));src=src.replace(/\\(["$\\\x60])/g,'$1')}
+  }
+  const paths=new Set(),names=new Set(),imports=new Set()
+  let prints=0,depth=0
+  const literal=t=>/^['"]/.test(t||'')
+  const unquote=t=>{ok(literal(t)&&!t.endsWith('\\'));return t.slice(1,-1).replace(/\\(.)/g,(_,v)=>{ok("nrt\\'\"".includes(v));return ({n:'\n',r:'\r',t:'\t'})[v]||v})}
+  const program=[],stack=[{indent:0,body:program}]
+  function variable(k){ok(/^[A-Za-z_]\w*$/.test(k)&&!['print','open','len','json','Path','range','for','in','with','import'].includes(k));names.add(k)}
+  function push(body){ok(stack.length<=3);stack.push({indent:null,body})}
+  function statements(row){
+   const tok=/[ \t]+|f?'(?:\\.|[^'\\])*'|f?"(?:\\.|[^"\\])*"|[A-Za-z_]\w*|\d+|[()\[\],.:=+*;-]|#.*/gy
+   let ts=[],i=0
+   while(i<row.length){
+    tok.lastIndex=i;const m=tok.exec(row);ok(m&&ts.length<300);i=tok.lastIndex
+    if(!/^[ \t#]/.test(m[0]))ts.push(m[0])
+   }
+   if(!ts.length)return
+   const indent=row.match(/^ */)[0].length
+   if(stack.at(-1).indent===null){ok(indent>stack.at(-2).indent);stack.at(-1).indent=indent}
+   while(stack.at(-1).indent>indent)stack.pop()
+   const block=stack.at(-1);ok(block.indent===indent)
+   const take=()=>{ok(ts.length);return ts.shift()}
+   const eat=t=>ts[0]===t?(take(),true):false,need=t=>ok(eat(t))
+   function file(){
+    need('(');const p=replayPath(unquote(take()),cwd);ok(p&&paths.size<8);paths.add(p)
+    if(eat(',')){
+     if(eat('encoding')){need('=');ok(/^utf-?8$/i.test(unquote(take())))}
+     else ok(unquote(take())==='r')
+    }
+    need(')')
+    return e=>{const t=str(e.files.get(p));ok(t.length<=4194304&&!t.includes('\0'));e.spend(t.length);return {file:t.replace(/\r\n?/g,'\n'),used:false}}
+   }
+   function read(v){ok(v?.file!==undefined&&v.used===false&&!Object.hasOwn(v,'__proto__')&&handles.has(v));v.used=true;return v.file}
+   function rows(v){if(Array.isArray(v))return v;const t=read(v);ok(t.length<=4194304&&(t.match(/\n/g)||[]).length<=50000);return t.match(/[^\n]*\n|[^\n]+$/g)||[]}
+   function handle(){const get=file();return e=>{const v=get(e);handles.add(v);return v}}
+   function indexValue(){
+    const neg=eat('-'),k=take()
+    ok(/^(?:0|[1-9]\d{0,7})$/.test(k)||names.has(k))
+    const sign=eat('+')?1:eat('-')?-1:0
+    const delta=sign?take():'0';ok(/^\d{1,7}$/.test(delta))
+    return e=>(neg?-1:1)*(names.has(k)?num(e.vars.get(k)):+k)+sign*(+delta)
+   }
+   function expr(){
+    ok(++depth<=12)
+    let v,k=ts[0]
+    if(k==='open'){take();v=handle()}
+    else if(k==='Path'){
+     take();ok(imports.has('Path'));const get=handle();need('.');need('read_text');need('(');need(')');v=e=>read(get(e))
+    }else if(k==='json'){
+     take();ok(imports.has(k));need('.');const method=take();ok(['load','loads'].includes(method))
+     need('(');const a=expr();need(')');v=e=>{const t=method==='load'?read(a(e)):str(a(e));e.spend(t.length);return JSON.parse(t)}
+    }else if(k==='len'){
+     take();need('(');const a=expr();need(')');v=e=>{const x=a(e);ok(x&&!handles.has(x)||x==='');if(typeof x==='string')e.spend(x.length);return typeof x==='string'?Array.from(x).length:Array.isArray(x)?x.length:typeof x==='object'?Object.keys(x).length:num(null)}
+    }else if(k==='['){
+     take()
+     if(eat('json')){
+      ok(imports.has('json'));need('.');need('loads');need('(');const item=take();ok(/^[a-zA-Z_]\w*$/.test(item));need(')');need('for');need(item);need('in');const a=expr();need(']')
+      v=e=>{const z=rows(a(e));ok(z.length<=50000);return z.map(t=>{e.spend(str(t).length+10);return JSON.parse(t)})}
+     }else{
+      const vals=[];while(!eat(']')){ok(vals.length<150);vals.push(expr());if(!eat(',')){need(']');break}}
+      v=e=>vals.map(x=>x(e))
+     }
+    }else if(literal(k)){
+     let t=unquote(take())
+     if(eat('*')){const n=take();ok(/^\d{1,4}$/.test(n)&&t.length*n<=32768);t=t.repeat(+n)}
+     v=()=>t
+    }else if(/^f['"]/.test(k||'')){
+     const text=unquote(take().slice(1)),fmt=/\{(\w+)([+-]\d+)?\}/g
+     ok(!/[{}]/.test(text.replace(fmt,'')))
+     for(const m of text.matchAll(fmt))ok(names.has(m[1]))
+     v=e=>text.replace(fmt,(_,key,delta)=>{const a=e.vars.get(key);return display(delta?num(a)+Number(delta):a)})
+    }else if(names.has(k)&&!['+','-'].includes(ts[1])){
+     take();v=e=>e.vars.get(k)
+    }else v=indexValue()
+    while(ts.length){
+     const a=v
+     if(eat('[')){
+      const start=ts[0]===':'?null:literal(ts[0])?unquote(take()):indexValue()
+      if(eat(':')){
+       ok(typeof start!=='string');const stop=ts[0]===']'?null:indexValue()
+       v=e=>{const x=a(e);e.spend(x.length);const z=seq(x).slice(start?.(e),stop?.(e));return typeof x==='string'?z.join(''):z}
+      }else{
+       ok(start!==null)
+       v=e=>{const x=a(e);if(typeof start==='string'){ok(x&&typeof x==='object'&&!handles.has(x)&&!Array.isArray(x)&&Object.hasOwn(x,start));return x[start]}
+        if(typeof x==='string')e.spend(x.length);const z=seq(x).at(start(e));ok(z!==undefined);return z}
+      }
+      need(']')
+     }else if(eat('.')){
+      const method=take();need('(')
+      if(method==='read')v=e=>read(a(e))
+      else if(method==='readlines')v=e=>rows(a(e))
+      else if(method==='splitlines')v=e=>{const x=str(a(e));e.spend(x.length);ok(!/[\r\v\f\x1c-\x1e\x85\u2028\u2029]/.test(x));return x?x.replace(/\n$/,'').split('\n'):[]}
+      else if(method==='strip')v=e=>{const x=str(a(e));e.spend(x.length);return x.trim()}
+      else if(method==='get'){
+       const key=unquote(take()),def=eat(',')?expr():()=>null
+       v=e=>{const x=a(e);ok(x&&typeof x==='object'&&!Array.isArray(x)&&!handles.has(x));return Object.hasOwn(x,key)?x[key]:def(e)}
+      }else if(['find','index','split','count'].includes(method)){
+       const sub=unquote(take());ok(sub)
+       const start=['index','find'].includes(method)&&eat(',')?indexValue():null
+       v=e=>{const t=str(a(e));e.spend(t.length)
+        if(method==='split'){ok(t.length<=1048576);return t.split(sub)}
+        if(method==='count')return t.split(sub).length-1
+        const off=start?start(e):0;ok(off>=0&&!/[\ud800-\udfff]/.test(t));const i=t.indexOf(sub,off);ok(i!==-1||method==='find');return i}
+      }else ok(false)
+      need(')')
+     }else break
+    }
+    depth--;return v
+   }
+   const add=fn=>block.body.push(fn)
+   do{
+    if(eat('import')){do{const k=take();ok(['json','re'].includes(k));imports.add(k)}while(eat(','))}
+    else if(eat('from')){need('pathlib');need('import');need('Path');imports.add('Path')}
+    else if(eat('print')){
+     prints++;need('(');const args=[]
+     if(!eat(')')){do{args.push(expr())}while(eat(','));need(')')}
+     add(e=>{for(const [i,a]of args.entries()){const s=display(a(e));e.spend(s.length+1);e.out+=(i?' ':'')+s}e.out+='\n'})
+    }else if(eat('with')){
+     need('open');const get=handle();need('as');const k=take();variable(k);need(':');ok(!ts.length)
+     const body=[];push(body);add(e=>{e.vars.set(k,get(e));e.exec(body);e.vars.delete(k)})
+    }else if(eat('for')){
+     const k=take();need('in');let vals
+     if(eat('range')){
+      need('(');const a=indexValue(),b=eat(',')?indexValue():null;need(')')
+      vals=e=>{const start=b?a(e):0,n=(b||a)(e)-start;ok(n>=0&&n<=500);return Array.from({length:n},(_,i)=>i+start)}
+     }else vals=expr()
+     need(':');ok(!ts.length);variable(k)
+     const body=[];push(body);add(e=>{const vs=rows(vals(e));ok(vs.length<=500);for(const x of vs){e.vars.set(k,x);e.exec(body)}})
+    }else{
+     const k=take();need('=');const a=expr();variable(k);add(e=>e.vars.set(k,a(e)))
+    }
+   }while(eat(';')&&ts.length)
+   ok(!ts.length)
+  }
+  ok(!src.includes('\t')&&src.split('\n').length<=160)
+  for(const row of src.split('\n'))statements(row)
+  ok(prints&&paths.size&&stack.at(-1).indent!==null)
+  return {extra:'python-reads',paths:[...paths],program}
+ }
+ const handles=new WeakSet()
+ function run(plan,files){
+  let budget=16*1024*1024,steps=0
+  const e={vars:new Map(),out:'',files,spend(n){budget-=n;ok(budget>=0)},exec(body){for(const op of body){ok(++steps<=3000);op(e);ok(e.out.length<=1048576)}}}
+  e.exec(plan.program)
+  return {output:e.out}
+ }
+ return {parse,run}
+})()
+
+
 function parseBash(cmd,cwd){
+ if(typeof cmd!=='string'||cmd.length>16384||/[\0\r]/.test(cmd))return null
+ const prior=priorRead(cmd,cwd)
+ if(prior)return prior
+ try{
+  if(/^\s*python3?\s/.test(cmd))return typeof pythonReads==='undefined'?null:pythonReads.parse(cmd,cwd)
+  return readCommands.compile(cmd.trim(),cwd)
+ }catch{return null}
+}
+function priorRead(cmd,cwd){
  if(typeof cmd!=='string'||cmd.length>16384||/[\0\r]/.test(cmd))return null
  const direct=parseBasicBash(cmd,cwd)
  if(direct)return direct
@@ -1403,6 +1818,10 @@ function parseBasicBash(cmd,cwd){
  return paths.length?{ops,paths}:null
 }
 function bashRead(plan,files){
+ if(plan.extra==='compound'||plan.extra==='python-reads'){
+  try{return plan.extra==='compound'?readCommands.run(plan,files):pythonReads.run(plan,files)}
+  catch{return {error:'输入不符合命令要求或超出安全处理范围'}}
+ }
  if(plan.extra)return extraRead(plan,files)
  let output=''
  for(const a of plan.ops){
@@ -1429,7 +1848,11 @@ function bashRead(plan,files){
 }
 function bashPlan(c){
  if(c?.name!=='Bash'||c.bash?.complete!==true)return null
- return parseBash(c.arguments.command,c.bash.cwd)
+ const cached=readCommands.cache.get(c)
+ if(cached&&cached.cmd===c.arguments.command&&cached.dir===c.bash.cwd)return cached.plan
+ const plan=parseBash(c.arguments.command,c.bash.cwd)
+ readCommands.cache.set(c,{cmd:c.arguments.command,dir:c.bash.cwd,plan})
+ return plan
 }
 // The CLI drops line breaks at the edges of stdout. Keep spaces and all internal blank lines.
 function compareText(tool,a,b){
@@ -1934,6 +2357,8 @@ function minimal(run,cut){
    step.reason='原始读取回执可能截断';issue(p,step.reason);continue
   }
   step.status=step.comparison==='mismatch'?'mismatch':'match'
+
+  if(step.status==='mismatch'&&shell.has(c.turn))step.reason=readCommands.explain(shell.get(c.turn),step.observed,step.expected)
   if(step.status!=='match')for(const key of paths)issue(key,'工具回执不符')
  }
  if(end)for(const p of changed){
