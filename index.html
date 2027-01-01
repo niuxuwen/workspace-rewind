@@ -101,6 +101,7 @@ code{word-break:break-all}
 <div id="sweepGrid"></div><div class="bar"><b id="sweepLocation"></b><button id="sweepExport">导出当前轨迹全节点 JSON</button></div>
 </div></div>
 <div id="blank"><span>05　↶　02</span><h2>从原始文件开始</h2>
+<p><b>MCP 嵌套重放</b>　将 events.jsonl 放在终点 terminal/ 旁边，可选附上原始 trace.jsonl。若同目录的 receipt.jsonl 与每次回执一致，还会交叉检查历史 work/。支持 replay 内的 FileChange 新建、补丁更新、只读命令和部分 Python 数值统计。逐步比对哈希和输出，缺证据的调用不计通过。</p>
 <p><b>混合目录</b>　支持原始会话、工具调用导出和一层嵌套压缩包。常见格式包括 Codex CLI 事件、OpenCode 消息与工具片段、Gemini CLI 的 toolCalls、Pi、OpenHands 动作和观察、LangChain 工具消息。只有结构或缺少必要证据时保留未核验状态。</p>
 <p><b>匹配终点</b>　可以放在同目录 workspace/，或为每条轨迹分别放置 a.jsonl 和 a.workspace/。重名候选不会自动绑定。点击导入详情查看来源与提示。不同运行请分目录保存。</p>
 <p><b>已解压的任务</b>　点「选择已解压的任务文件夹」，选中单个任务目录。网页会把其中的多条会话归到同一个任务下，分别匹配终点。</p>
@@ -1060,7 +1061,7 @@ const TrajectoryNormalizer=(()=>{
   m.nonText=m.paired-m.textResults
   m.missing=m.calls-m.paired
   m.evidence=tools.filter(e=>e.localText||e.bash?.complete).length
-  if(convert&&!m.evidence)m.warnings.push('缺原生文本证据，只能检查调用结构，不能确认工作区恢复')
+  if(convert&&!m.evidence&&!tools.some(e=>/^(?:mcp:[^/]+\/|mcp__.+(?:__|\.))?replay$/.test(e.name)))m.warnings.push('缺原生文本证据，只能检查调用结构，不能确认工作区恢复')
   for(const e of tools){
    e.operation=operation(e.name)
    const q=getArgs(e.arguments)
@@ -1494,7 +1495,302 @@ function benignTool(call,reply,plan){
 }
 
 
+// MCP calls are evidence, never authorization to invoke servers or user code.
+const McpRewind=(()=>{
+ const sessions=new WeakMap()
+ const obj=x=>x!==null&&typeof x==='object'&&!Array.isArray(x)
+ const decode=x=>{if(isStr(x)){try{return JSON.parse(x)}catch{return null}}return x}
+ const canonical=x=>JSON.stringify(x,(_,v)=>obj(v)?Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])):v)
+ const isReplay=c=>/^(?:mcp:[^/]+\/|mcp__.+(?:__|\.))?replay$/.test(c.name)
+ const path=p=>safe(p,'/workspace')
+ function unwrap(c,out){
+  const base={turn:c.turn,id:c.call_id,tool:c.name}
+  if(!isReplay(c))return {...base,reason:'非 MCP replay 调用，未纳入本次嵌套重放'}
+  try{
+   const ev=decode(decode(c.arguments)?.event)
+   const item=ev?.item??ev
+   if(!item||!(item.type==='FileChange'||item.type==='function_call'&&item.name==='exec_command'))return {...base,reason:'探针或尚未支持的 MCP 事件'}
+   const file=item.type==='FileChange',inner=file?item.id:item.call_id
+   base.tool=file?'MCP · FileChange':'MCP · exec_command'
+   base.innerId=inner
+   const receipt=decode(out?.output??out?.structured_output)
+   check(isStr(inner)&&inner&&out&&!out.is_error&&obj(receipt),'缺少有效 MCP 回执')
+   check(receipt.id===inner,'内外回执编号不一致')
+   check(!receipt.error&&!receipt.isError,'MCP 返回错误')
+   if(!file){
+    const q=decode(item.arguments)
+    check(isStr(q?.cmd)&&(q.workdir??'/workspace')==='/workspace','命令缺少工作区或目录不匹配')
+    check(Number.isSafeInteger(receipt.exit)&&isStr(receipt.stdout)&&isStr(receipt.stderr),'命令回执缺少退出码或输出')
+    return {...base,ev,cmd:q.cmd,receipt}
+   }
+   check(item.status==='completed'&&obj(item.changes)&&obj(receipt.hashes),'文件变更未完成或缺少哈希')
+   const edits=Object.entries(item.changes).map(([name,d])=>{
+    const p=path(name)
+    check(!d.move_path&&['add','update'].includes(d.type),'变更暂不支持或缺少逆向证据')
+    check(isStr(d.type==='add'?d.content:d.unified_diff),'变更缺少正文或补丁')
+    return {kind:d.type,path:p,body:d.content,diff:d.unified_diff}
+   })
+   const pairs=Object.entries(receipt.hashes).map(([key,val])=>[path(key),val])
+   const hashes=new Map(pairs)
+   check(edits.length>0&&edits.length<=500&&new Set(edits.map(e=>e.path)).size===edits.length,'变更路径重复或数量异常')
+   check(edits.length===pairs.length&&hashes.size===pairs.length&&edits.every(e=>/^[a-f0-9]{64}$/.test(hashes.get(e.path))),'变更与回执哈希路径不一致')
+   return {...base,ev,edits,hashes}
+  }catch(e){return {...base,reason:e.message}}
+ }
+ async function digest(s){
+  const buf=await crypto.subtle.digest('SHA-256',bytes(s))
+  return Array.from(new Uint8Array(buf),v=>v.toString(16).padStart(2,'0')).join('')
+ }
+ // A full postimage hash can confirm a candidate built from a diff. A partial
+ // hunk alone is never regarded as a complete file.
+ function candidate(diff){
+  const rows=diff.split('\n'),first=rows[0].startsWith('--- ')?2:0
+  if(!/^@@ -[01](?:,|\s)/.test(rows[first]))return
+  let text=''
+  for(let i=first+1;i<rows.length;i++){
+   if(rows[i].startsWith('@@'))return
+   if(/^[ -]/.test(rows[i]))text+=rows[i].slice(1)+(rows[i+1]==='\\ No newline at end of file'?'':'\n')
+  }
+  return text
+ }
+ function evidence(rows,ops){
+  const additions=new Map(),answers=new Map(),events=[]
+  const ids=new Set()
+  for(const r of rows){
+   const v=r.payload??r
+   if(v.type==='function_call_output'){
+    check(!answers.has(v.call_id),'原始轨迹回执重复')
+    answers.set(v.call_id,v.output)
+   }else if(v.type==='function_call'||v.item?.type==='FileChange'){
+    const id=v.call_id??v.item?.id
+    check(id&&!ids.has(id),'原始轨迹编号重复');ids.add(id)
+    events.push(v)
+   }else check(['session_meta','task_started','task_complete','turn_context','message'].includes(v.type)||v.item?.type==='UserMessage','原始轨迹有无法确认的其他操作')
+  }
+  check(events.length>=ops.length&&ops.every((op,i)=>op.ev&&canonical(op.ev)===canonical(events[events.length-ops.length+i])),'与原始轨迹的操作序列不一致')
+  for(const e of events.slice(0,events.length-ops.length)){
+   check(e.item?.status==='completed'&&obj(e.item.changes),'前序包含未知操作')
+   for(const [name,d] of Object.entries(e.item.changes)){
+    check(!d.move_path&&['add','update'].includes(d.type),'前序变更无法重建')
+    change(additions,{path:path(name),kind:d.type,body:d.content,diff:d.unified_diff},false)
+   }
+  }
+  return {additions,answers}
+ }
+ // Only model these exact Python expression families. Input programs are data.
+ function scriptPlan(cmd,files){
+  const m=cmd.match(/^python3?(?: -B)? ([\p{L}\p{N}_.+/-]+\.py)$/u)
+  if(!m)return
+  const script=path(m[1]),body=files.get(script)?.replace(/\r\n/g,'\n')
+  if(!body)return
+  const lines=body.trimEnd().split('\n')
+  if(lines.length===2&&lines[0]==='from pathlib import Path'){
+   const row=lines[1].match(/^print\(sum\(map\(int,Path\('([^'\\]+)'\)\.read_text\(\)\.split\(\)\)\)\)$/)
+   if(row)return {kind:'sum',src:path(row[1]),script}
+  }
+  if(lines.length!==6||lines[0]!=='import statistics,json'||lines[1]!=='from pathlib import Path')return
+  const cfg=lines[2].match(/^cfg=json\.loads\(Path\('([^'\\]+)'\)\.read_text\(\)\)$/)
+  const csv=lines[3].match(/^x=\[int\(r\.split\(','\)\[(\d)\]\) for r in Path\('([^'\\]+)'\)\.read_text\(\)\.splitlines\(\)\[1:\]\]$/)
+  const expr=lines[4].match(/^v=\((sum\(x\)|max\(x\)|min\(x\)|max\(x\)-min\(x\)|statistics\.median\(x\)|round\(sum\(x\)\/len\(x\),3\))\)\*cfg\['([^'\\]+)'\]$/)
+  const output=lines[5].match(/^Path\('([^'\\]+)'\)\.write_text\('((?:[^'\\]|\\n)+)'\+str\(v\)\+'\\n'\)$/)
+  if(!cfg||!csv||!expr||!output)return
+  return {kind:'aggregate',script,cfg:path(cfg[1]),src:path(csv[2]),col:+csv[1],expr:expr[1],factor:expr[2],dest:path(output[1]),header:output[2].replace(/\\n/g,'\n')}
+ }
+ function simulate(op,files){
+  const plan=scriptPlan(op.cmd,files)
+  if(!plan){
+   const read=parseBash(op.cmd,'/workspace')
+   check(read,'命令超出只读模拟范围，或缺少原始脚本')
+   const r=bashRead(read,files)
+   check(!r.error,r.error)
+   return {stdout:r.output,created:false}
+  }
+  const data=files.get(plan.src)
+  check(isStr(data),'缺少脚本输入 '+plan.src)
+  const num=s=>{check(isStr(s)&&/^[+-]?\d+$/.test(s.trim())&&Number.isSafeInteger(+s),'无法无损解析整数');return Number(s)}
+  const sum=a=>a.reduce((x,y)=>{check(Number.isSafeInteger(x+y),'超出安全整数范围');return x+y},0)
+  if(plan.kind==='sum')return {stdout:String(sum(data.trim().split(/\s+/).filter(Boolean).map(num)))+'\n',created:false}
+  check(!files.has(plan.dest),'生成目标已存在')
+  const factor=decode(files.get(plan.cfg))?.[plan.factor]
+  check(Number.isSafeInteger(factor),'缺少整数缩放参数')
+  const x=data.replace(/\r\n?/g,'\n').replace(/\n$/,'').split('\n').slice(1).map(r=>num(r.split(',')[plan.col]))
+  check(x.length&&x.length<=100000,'数据为空或超出范围')
+  let v,decimal=false
+  if(plan.expr==='sum(x)')v=sum(x)
+  else if(plan.expr==='round(sum(x)/len(x),3)'){
+   const mean=sum(x)/x.length
+   check(Math.abs(Math.abs(mean*1000%1)-0.5)>1e-8,'舍入边界需要 Python 复核')
+   v=Number(mean.toFixed(3));decimal=true
+  }else{
+   x.sort((a,b)=>a-b)
+   if(plan.expr==='statistics.median(x)'){
+    const j=Math.floor(x.length/2);decimal=x.length%2===0
+    v=decimal?sum([x[j-1],x[j]])/2:x[j]
+   }else v=plan.expr==='max(x)'?x.at(-1):plan.expr==='min(x)'?x[0]:x.at(-1)-x[0]
+  }
+  v*=factor
+  check(Number.isFinite(v)&&Math.abs(v)<=Number.MAX_SAFE_INTEGER,'计算结果超出范围')
+  files.set(plan.dest,plan.header+String(v)+(decimal&&Number.isInteger(v)?'.0':'')+'\n')
+  return {stdout:'',created:true,dest:plan.dest}
+ }
+ async function prepare(run){
+  const calls=run.trace.filter(e=>e.type==='function_call')
+  if(!calls.some(isReplay)||run.normalization?.unit!=='tool_call')return
+  const replies=new Map(run.trace.filter(e=>e.type==='function_call_output').map(e=>[e.call_id,e]))
+  const ops=calls.map(c=>unwrap(c,replies.get(c.call_id)))
+  if(!ops.some(op=>op.ev||op.innerId))return
+  const start=new Map(),answers=new Map(),notes=[],hashes=new Map()
+  const end=run.terminal?new Map(Object.entries(run.terminal)):null
+  const sha=async s=>{
+   if(!hashes.has(s))hashes.set(s,await digest(s))
+   return hashes.get(s)
+  }
+  if(run.replaySource)try{
+   const ref=evidence(run.replaySource,ops)
+   for(const [k,v] of ref.additions)start.set(k,v)
+   for(const [k,v] of ref.answers)answers.set(k,v)
+   notes.push('原始轨迹的事件编号、参数和顺序已匹配，附加核对原始工具输出。')
+  }catch(e){notes.push('未采用旁边的原始轨迹 · '+e.message)}
+  // Compare the historical run only when all independent receipts bind it
+  // to this session. Never seed the reconstruction from that work directory.
+  const observedDiff=[]
+  if(end&&run.replayAudit)try{
+   const {receipts,work}=run.replayAudit
+   check(ops.every(op=>op.ev)&&Array.isArray(receipts)&&receipts.length===ops.length,'回执数量不一致')
+   for(const [i,row] of receipts.entries()){
+    const t=row.content
+    check(Array.isArray(t)&&t.length===1&&t[0].type==='text'&&canonical(decode(t[0].text))===canonical(decode(replies.get(ops[i].id)?.output)),'运行回执不一致')
+   }
+   const diff=[]
+   let total=0
+   for(const [p,v] of end){
+    const f=work.get(p)
+    if(!f){diff.push(p);continue}
+    total+=f.size
+    check(f.size<=W.maxEntry&&total<=W.maxEntry,'历史文件过大')
+    if(W.metadata(await f.read())!==v)diff.push(p)
+   }
+   observedDiff.push(...diff)
+   notes.push('已核对同目录 receipt.jsonl，历史 work/ 只作对照，未用于恢复。'+(diff.length?'历史运行与指定终点不一致 · '+diff.join('、'):'历史运行与指定终点已载入文件一致。'))
+  }catch(e){notes.push('未采用历史运行旁证 · '+e.message)}
+  const known=new Set()
+  for(const op of ops)for(const e of op.edits||[]){
+   if(known.has(e.path))continue
+   known.add(e.path)
+   if(end?.has(e.path)||start.has(e.path)||e.kind!=='update')continue
+   try{
+    const v=candidate(e.diff),post=patch(v,e.diff,false)
+    if(await sha(post)===op.hashes.get(e.path))start.set(e.path,v)
+   }catch{}
+  }
+  // Record actual bodies independently for each postimage reached on the
+  // reverse walk. Hashing is async; node replay can then compare synchronously.
+  const inverse=new Map(end||[])
+  for(const op of [...ops].reverse()){
+   if(op.edits)for(const e of op.edits)try{
+    if(inverse.has(e.path))await sha(inverse.get(e.path))
+    change(inverse,e,true)
+   }catch{inverse.delete(e.path)}
+   if(op.cmd)try{
+    const dest=scriptPlan(op.cmd,inverse)?.dest
+    if(dest&&op.receipt.created===true)inverse.delete(dest)
+   }catch{}
+  }
+  const forward=new Map(start)
+  for(const [k,v] of inverse)forward.set(k,v)
+  for(const op of ops){
+   if(op.edits)for(const e of op.edits)try{change(forward,e,false);await sha(forward.get(e.path))}catch{forward.delete(e.path)}
+   if(op.cmd)try{simulate(op,forward)}catch{}
+  }
+  sessions.set(run,{ops,end,start,answers,notes,hashes,observedDiff})
+ }
+ function evaluate(run,cut){
+  const {ops,end,start,answers,notes:base,hashes,observedDiff}=sessions.get(run)
+  const checks=[],skipped=[],issues=[],notes=[...base],files=new Map(end||start)
+  const future=ops.filter(o=>o.turn>cut),touch=new Set(),missing=new Set()
+  let conflict=false
+  const warn=(p,s)=>{issues.push(s+' · '+p);missing.add(p);files.delete(p)}
+  if(end){
+   for(const op of [...future].reverse()){
+    if(op.edits)for(const e of op.edits){
+     if(missing.has(e.path))continue
+     try{change(files,e,true)}catch(err){
+      if(files.has(e.path))conflict=true
+      warn(e.path,err.message)
+     }
+    }
+    if(op.cmd)try{
+     const dest=scriptPlan(op.cmd,files)?.dest
+     if(dest&&op.receipt.created===true)files.delete(dest)
+    }catch{}
+   }
+  }else for(const op of ops.slice(0,cut)){
+   if(op.edits)for(const e of op.edits)try{
+    change(files,e,false)
+    check(hashes.get(files.get(e.path))===op.hashes.get(e.path),'切点前哈希不符')
+   }catch(err){warn(e.path,err.message)}
+   if(op.cmd)try{simulate(op,files)}catch{}
+  }
+  const state=new Map(files)
+  for(const op of future){
+   const step={id:op.id,turn:op.turn,tool:op.tool,innerId:op.innerId}
+   if(op.reason){skipped.push({...step,reason:op.reason});continue}
+   try{
+    let ok=true
+    if(op.edits){
+     const tmp=new Map(state),actual=new Map()
+     for(const e of op.edits){
+      change(tmp,e,false)
+      const sum=hashes.get(tmp.get(e.path))
+      check(sum,'缺少可核对的写入后哈希')
+      actual.set(e.path,sum)
+      if(sum!==op.hashes.get(e.path))ok=false
+     }
+     step.expected=Object.fromEntries(op.hashes);step.observed=Object.fromEntries(actual)
+     for(const e of op.edits){touch.add(e.path);state.set(e.path,tmp.get(e.path))}
+     if(!ok)step.reason='文件哈希不符'
+    }else{
+     const r=simulate(op,state),ref=op.receipt
+     const output='Process exited with code 0\nOutput:\n'+r.stdout
+     step.command=op.cmd;step.observed={exit:0,stdout:r.stdout,stderr:'',created:r.created}
+     step.expected={exit:ref.exit,stdout:ref.stdout,stderr:ref.stderr,created:ref.created}
+     ok=ref.exit===0&&r.stdout===ref.stdout&&ref.stderr===''&&(ref.output===undefined||ref.output===output)&&(ref.created===undefined||ref.created===r.created)
+     if(answers.has(op.innerId)){
+      step.original=answers.get(op.innerId)
+      if(output!==step.original){ok=false;step.reason='与原始轨迹的命令输出不符'}
+     }
+     if(r.dest){
+      step.produced=r.dest
+      touch.add(r.dest)
+      if(!end?.has(r.dest)){step.status='pending';step.reason='缺少脚本产物的终点正文'}
+      else if(state.get(r.dest)!==end.get(r.dest)&&!future.some(x=>x.turn>op.turn&&x.edits?.some(e=>e.path===r.dest))){ok=false;step.reason='脚本产物与终点不一致'}
+     }
+     if(r.dest&&observedDiff.includes(r.dest)){
+      step.historicalMismatch=true
+      step.recomputedMatchesReceipt=ok
+      ok=false;step.reason='历史运行产物与指定终点不一致 · '+r.dest
+     }
+     if(!ok&&!step.reason)step.reason='命令输出或退出状态不符'
+    }
+    step.status=!ok?'mismatch':step.status||'match'
+    if(step.status!=='match')issues.push('第 '+op.turn+' 步 · '+step.reason)
+    checks.push(step)
+   }catch(err){skipped.push({...step,reason:err.message})}
+  }
+  if(end)for(const p of touch)if(!end.has(p)||state.get(p)!==end.get(p)){conflict=true;issues.push('终点正文不符 · '+p)}
+  if(observedDiff.length&&!checks.some(c=>c.historicalMismatch))issues.push('历史运行目录与终点存在差异，本切点未覆盖差异来源')
+  const status=conflict||checks.some(c=>c.status==='mismatch')?'failed':!checks.length?'pending':issues.length||skipped.length?'review':'matched'
+  notes.unshift('MCP 嵌套重放 · 逐步核对文件 SHA-256、命令输出及可用的终点正文。只模拟受支持的命令，不执行上传代码。')
+  if(!end)notes.push('仅使用前序文件记录及通过完整哈希验证的补丁。不能由哈希补全未知正文。')
+  const n=touch.size
+  return {status,replay:status,observedDiff,mode:end?'terminal':'trace',files:Object.fromEntries(files),checks,skipped,notes,issues,gaps:issues,n,passed:status==='matched'?n:0,created:[],historyOnly:[],source:'local-text-subset',cut,end:ops.length,last:ops.length,partial:{},aligned:true}
+ }
+ return {prepare,has:r=>sessions.has(r),evaluate,isReplay}
+})()
+
+
 function minimal(run,cut){
+ if(McpRewind.has(run))return McpRewind.evaluate(run,cut)
  const root='/workspace', calls=run.trace.filter(e=>e.type==='function_call')
  const wm=new Map(run.writes.map(w=>[w.turn,w]))
  const normalized=new Map(run.trace.filter(e=>e.type==='function_call_output').map(e=>[e.call_id,e.output]))
@@ -1962,7 +2258,7 @@ function setup(v,name){
    v.terminal?'内嵌终点 · '+Object.keys(v.terminal).length+' 个文件':'仅轨迹 · 未加载终点')
   const m=v.normalization
   $('norm').disabled=!m
-  $('format').textContent=m?((m.adapter?m.adapter+' / ':'')+m.format+' · '+m.calls+' 次调用 · '+m.paired+' 条已配对回执 · 缺失 '+(m.calls-m.paired)+' · 非文本 '+(m.nonText??'未知')+' · '+m.warnings.length+' 项提示。'+(m.unit==='tool_call'?'按工具调用编号。':'按原始轮次编号。')):'示例或既有任务包'
+  $('format').textContent=m?((McpRewind.has(v)?'MCP 嵌套事件 · ':'')+(m.adapter?m.adapter+' / ':'')+m.format+' · '+m.calls+' 次调用 · '+m.paired+' 条已配对回执 · 缺失 '+(m.calls-m.paired)+' · 非文本 '+(m.nonText??'未知')+' · '+m.warnings.length+' 项提示。'+(m.unit==='tool_call'?'按工具调用编号。':'按原始轮次编号。')):'示例或既有任务包'
   $('cut').replaceChildren(...turns.filter(t=>t<last).map(t=>new Option(t?'第 '+t+(m?.unit==='tool_call'?' 步结束时':' 轮结束时'):'会话开始前',t)))
   $('cut').value=batch?batch.report[Number($('run').value)].cut:v.cut??turns.filter(t=>t<last).at(-1)
   check($('cut').value!=='','切点无效')
@@ -2355,7 +2651,7 @@ async function buildCatalog(files,folderName='',active=()=>true){
    const s=await importText(e,n);total+=Math.max(e.size,s.length)
    const doc=await documentInput(s,active)
    const m=doc.r?.normalization
-   generic.push({n,kind:m?.adapter||m?.format||'多条记录',embedded:!!doc.r?.terminal,task:!!doc.task})
+   generic.push({n,mcp:doc.r?.trace?.some(e=>e.type==='function_call'&&McpRewind.isReplay(e)),kind:m?.adapter||m?.format||'多条记录',embedded:!!doc.r?.terminal,task:!!doc.task})
   }catch(err){
    if(!active())throw err
    info.notes.push(n+' · '+err.message.slice(0,135))
@@ -2377,6 +2673,15 @@ async function buildCatalog(files,folderName='',active=()=>true){
   const bases=new Set([dir])
   const runDir=dir.replace(/(?:^|\/)(?:\.?(?:codex|claude|pi|gemini)\/)?(?:agent\/)?(?:sessions?|traces?|trajectories|logs?|rollouts?|chats?|events|history|records|agent|runs)(?:\/\d{2,4})*\/$/i,x=>x.startsWith('/')?'/':'')
   bases.add(runDir)
+  if(i.mcp){
+   const parent=dir.replace(/(?:cli-[^/]+|codex|cli)\/$/i,'')
+   bases.add(parent)
+   const sources=[...new Set([dir,parent])].flatMap(p=>['trace.jsonl','original.jsonl','source.jsonl'].map(k=>p+k)).filter(p=>p!==i.n&&files.has(p))
+   if(sources.length===1)i.companion=sources[0]
+   if(files.has(parent+'receipt.jsonl')&&prefix.has(lower(parent+'work/'))){
+    i.audit={receipts:parent+'receipt.jsonl',work:getDir(lower(parent+'work/'))}
+   }
+  }
   const scoped=new Set(),common=new Set()
   function find(group,path){
    for(const ext of ['/','.json','.zip','.tar','.tgz','.tar.gz']){
@@ -2402,6 +2707,7 @@ async function buildCatalog(files,folderName='',active=()=>true){
   else owners.forEach(i=>i.ambiguous=true)
  }
  for(const item of generic.sort((a,b)=>a.n<b.n?-1:a.n>b.n?1:0)){
+  if(item.companion)info.entries.push(item.n+' · 原始轨迹候选 '+item.companion)
   if(item.ambiguous)info.notes.push(item.n+' · 多条记录或多个终点，未自动绑定，请手动选择终点')
   let id=item.n
   while(groups.has(id))id+=' · 轨迹'
@@ -2671,6 +2977,14 @@ async function importSource(f,version){
     r.normalization.warnings.push('终点未载入，按仅轨迹处理 · '+err.message)
    }
   }
+  if(item.audit&&r.terminal)try{
+   const receipts=parseDocument(await readEntry(files.get(item.audit.receipts)))
+   r.replayAudit={receipts:Array.isArray(receipts)?receipts:[receipts],work:item.audit.work}
+  }catch(err){r.normalization.warnings.push('未读取历史回执 · '+err.message)}
+  if(item.companion){
+   try{r.replaySource=parseDocument(await readEntry(files.get(item.companion)))}
+   catch(e){r.normalization.warnings.push('原始轨迹未载入 · '+e.message)}
+  }
   if(r.localTask)r.localTask.seq=runs.length+1
   r.inputName=name
   runs.push(r)
@@ -2688,7 +3002,9 @@ async function loadFile(){
   check(f||demoIndex!==null,'请先选择交互轨迹，或点击上方示例')
   const result=f?await importSource(f,version):{r:{...demos[demoIndex]}}
   if(rev!==version)return
-  if(result.task){setBatch(result.task,f.webkitRelativePath?.split('/')[0]||f.name);return}
+  if(result.task){
+   for(const r of result.task.runs){await McpRewind.prepare(r);if(rev!==version)return}
+   setBatch(result.task,f.webkitRelativePath?.split('/')[0]||f.name);return}
   const v=result.r
   const w=$('wsFile').files[0]
   const changed=w||$('end').files.length||$('writes').files.length
@@ -2710,6 +3026,7 @@ async function loadFile(){
    check(!$('writes').files.length&&!$('actual').files.length,'仅 Codex 支持补充文件')
    v.localTask={...v.localTask,aligned:v.localTask?.aligned??true,terminalCount:Object.keys(v.terminal||{}).length}
   }
+  if(v.normalization)await McpRewind.prepare(v)
   if(rev===version)setup(v,f?f.webkitRelativePath?.split('/')[0]||f.name:demoIndex?'SIM-03':'SIM-01')
  }catch(e){if(rev===version)$('error').textContent=e.message}
  finally{if(rev===version)$('busy').textContent=''}
